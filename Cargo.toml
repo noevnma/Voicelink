@@ -1,6 +1,6 @@
 [package]
 name = "voicelink"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2021"
 description = "Ultra-low-latency, end-to-end encrypted virtual microphone streaming over LAN, Tailscale, IPv6, and WAN"
 authors = ["Aditya Sharma"]
@@ -40,6 +40,9 @@ keyring = { version = "3", features = ["windows-native", "apple-native", "sync-s
 # Error Handling
 thiserror = "2"
 
+# Screen sharing & crisp camera frames
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = "0.19"
@@ -50,9 +53,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
 ] }
 window-vibrancy = "0.5"
 

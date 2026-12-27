@@ -4,15 +4,15 @@ use crate::audio::{
 };
 use crate::config::{CodecMode, HotkeyBinding, IpPreference, P2pCallConfig, P2pCallRole};
 use crate::crypto::{
-    handshake, AuthRateLimiter, AuthRejectReason, HandshakeAudioConfig, PacketType, ReplayCheck,
-    ReplayWindow, SessionCipher, SessionKey, PROTOCOL_MAGIC,
+    handshake, x25519, AuthRateLimiter, AuthRejectReason, HandshakeAudioConfig, PacketType,
+    ReplayCheck, ReplayWindow, SessionCipher, SessionKey, WideReplayWindow, PROTOCOL_MAGIC,
 };
 use crate::dsp::{
     linear_to_db, soft_limit_tanh, PacketLossConcealer, SharedDspState, VoiceDspProcessor,
 };
 use crate::network::{
     adapt_target_for_socket, create_low_latency_udp_socket, format_peer, normalize_ip,
-    resolve_target_candidates, BannerLevel, StatusBanner,
+    resolve_target_candidates, tune_udp_socket_for_high_throughput, BannerLevel, StatusBanner,
 };
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::Stream;
@@ -20,6 +20,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -295,6 +296,8 @@ impl CueSynth {
 
 /// Lock-free atomic state shared between UI, global hotkey poller, network loop, and `cpal` callbacks.
 pub struct P2pLiveState {
+    pub screen: Arc<crate::screen::ScreenShare>,
+    pub camera: Arc<crate::camera::CameraShare>,
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
     pub mic_muted_before_deafen: AtomicBool,
@@ -337,6 +340,8 @@ impl Default for P2pLiveState {
         dsp.limiter_enabled.store(true, Ordering::Relaxed);
 
         Self {
+            screen: Default::default(),
+            camera: Default::default(),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             mic_muted_before_deafen: AtomicBool::new(false),
@@ -570,6 +575,7 @@ pub struct P2pTelemetry {
     pub packets_received: AtomicU64,
     pub packets_lost: AtomicU64,
     pub underruns: AtomicU64,
+    pub pfs_active: AtomicBool,
 }
 
 impl Default for P2pTelemetry {
@@ -580,6 +586,7 @@ impl Default for P2pTelemetry {
             packets_received: AtomicU64::new(0),
             packets_lost: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            pfs_active: AtomicBool::new(false),
         }
     }
 }
@@ -591,6 +598,7 @@ impl P2pTelemetry {
         self.packets_received.store(0, Ordering::Relaxed);
         self.packets_lost.store(0, Ordering::Relaxed);
         self.underruns.store(0, Ordering::Relaxed);
+        self.pfs_active.store(false, Ordering::Relaxed);
     }
 
     pub fn rtt_ms(&self) -> f32 {
@@ -1335,6 +1343,12 @@ impl P2pCallManager {
         }
 
         self.clear_banner();
+        if passphrase.trim().len() < 10 {
+            self.set_banner(
+                BannerLevel::Warning,
+                "Short room code (<10 chars) is vulnerable to offline guessing. Use Generate for a stronger secret.",
+            );
+        }
         self.live.sync_from_config(&cfg);
         self.live.reset_meters();
         self.telemetry.reset();
@@ -1463,6 +1477,7 @@ fn run_host_call(mut ctx: WorkerCtx) {
                 return;
             }
         };
+    tune_udp_socket_for_high_throughput(&socket);
 
     set_p2p_state(
         &ctx.state,
@@ -1489,6 +1504,7 @@ fn run_host_call(mut ctx: WorkerCtx) {
     let (mut capture_opt, mut playback_opt) = open_initial_audio_streams(&ctx);
 
     const MAX_PENDING_HANDSHAKES: usize = 256;
+    const MAX_PENDING_PER_IP: usize = 4;
     let mut rate_limiter = AuthRateLimiter::default();
     let mut pending: HashMap<SocketAddr, PendingP2pChallenge> = HashMap::new();
     let mut last_pending_prune = Instant::now();
@@ -1532,9 +1548,18 @@ fn run_host_call(mut ctx: WorkerCtx) {
                     let _ = socket.send_to(&rej, src);
                     continue;
                 }
-                if !pending.contains_key(&src) && pending.len() >= MAX_PENDING_HANDSHAKES {
-                    pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+                if !pending.contains_key(&src) {
                     if pending.len() >= MAX_PENDING_HANDSHAKES {
+                        pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+                        if pending.len() >= MAX_PENDING_HANDSHAKES {
+                            continue;
+                        }
+                    }
+                    let same_ip_count = pending
+                        .keys()
+                        .filter(|addr| addr.ip() == src.ip())
+                        .count();
+                    if same_ip_count >= MAX_PENDING_PER_IP {
                         continue;
                     }
                 }
@@ -1608,15 +1633,35 @@ fn run_host_call(mut ctx: WorkerCtx) {
                             continue;
                         };
                         let (host_prefix, joiner_prefix) = directional_nonce_prefixes(nonce_prefix);
+                        let Ok(video_key) = stream_key.derive_video_subkey(&nonce_prefix) else {
+                            continue;
+                        };
+                        let Ok(camera_key) = stream_key.derive_camera_subkey(&nonce_prefix) else {
+                            continue;
+                        };
                         let tx_cipher = SessionCipher::new(stream_key.clone_key(), host_prefix);
-                        let rx_cipher = SessionCipher::new(stream_key, joiner_prefix);
+                        let rx_cipher = SessionCipher::new(stream_key.clone_key(), joiner_prefix);
+                        let tx_video_cipher =
+                            SessionCipher::new(video_key.clone_key(), host_prefix);
+                        let rx_video_cipher = SessionCipher::new(video_key, joiner_prefix);
+                        let tx_camera_cipher =
+                            SessionCipher::new(camera_key.clone_key(), host_prefix);
+                        let rx_camera_cipher = SessionCipher::new(camera_key, joiner_prefix);
 
                         let codec = CodecMode::from_id(audio_cfg.codec_id);
                         run_active_full_duplex(
                             &socket,
                             src,
+                            stream_key,
+                            host_prefix,
+                            joiner_prefix,
+                            true,
                             tx_cipher,
                             rx_cipher,
+                            tx_video_cipher,
+                            rx_video_cipher,
+                            tx_camera_cipher,
+                            rx_camera_cipher,
                             codec,
                             ok_pkt.as_deref(),
                             &mut ctx,
@@ -1726,6 +1771,7 @@ fn run_join_call(mut ctx: WorkerCtx) {
                 return;
             }
         };
+    tune_udp_socket_for_high_throughput(&socket);
 
     let probe_targets: Vec<SocketAddr> = candidates
         .iter()
@@ -1924,16 +1970,52 @@ fn run_join_call(mut ctx: WorkerCtx) {
         }
     };
     let (host_prefix, joiner_prefix) = directional_nonce_prefixes(challenge.nonce_prefix);
+    let video_key = match stream_key.derive_video_subkey(&challenge.nonce_prefix) {
+        Ok(k) => k,
+        Err(e) => {
+            emit_p2p_banner(
+                &ctx.banner,
+                BannerLevel::Error,
+                format!("Video key derivation failed: {e}"),
+            );
+            set_p2p_state(&ctx.state, P2pCallState::Idle);
+            return;
+        }
+    };
+    let camera_key = match stream_key.derive_camera_subkey(&challenge.nonce_prefix) {
+        Ok(k) => k,
+        Err(e) => {
+            emit_p2p_banner(
+                &ctx.banner,
+                BannerLevel::Error,
+                format!("Camera key derivation failed: {e}"),
+            );
+            set_p2p_state(&ctx.state, P2pCallState::Idle);
+            return;
+        }
+    };
     let tx_cipher = SessionCipher::new(stream_key.clone_key(), joiner_prefix);
-    let rx_cipher = SessionCipher::new(stream_key, host_prefix);
+    let rx_cipher = SessionCipher::new(stream_key.clone_key(), host_prefix);
+    let tx_video_cipher = SessionCipher::new(video_key.clone_key(), joiner_prefix);
+    let rx_video_cipher = SessionCipher::new(video_key, host_prefix);
+    let tx_camera_cipher = SessionCipher::new(camera_key.clone_key(), joiner_prefix);
+    let rx_camera_cipher = SessionCipher::new(camera_key, host_prefix);
 
     let (mut capture_opt, mut playback_opt) = open_initial_audio_streams(&ctx);
 
     run_active_full_duplex(
         &socket,
         target_addr,
+        stream_key,
+        joiner_prefix,
+        host_prefix,
+        false,
         tx_cipher,
         rx_cipher,
+        tx_video_cipher,
+        rx_video_cipher,
+        tx_camera_cipher,
+        rx_camera_cipher,
         desired_codec,
         None,
         &mut ctx,
@@ -2127,8 +2209,16 @@ fn drain_waiting_commands(
 fn run_active_full_duplex(
     socket: &UdpSocket,
     peer: SocketAddr,
-    tx_cipher: SessionCipher,
-    rx_cipher: SessionCipher,
+    base_stream_key: SessionKey,
+    my_prefix: [u8; 4],
+    peer_prefix: [u8; 4],
+    is_host: bool,
+    mut tx_cipher: SessionCipher,
+    mut rx_cipher: SessionCipher,
+    mut tx_video_cipher: SessionCipher,
+    mut rx_video_cipher: SessionCipher,
+    mut tx_camera_cipher: SessionCipher,
+    mut rx_camera_cipher: SessionCipher,
     desired_codec: CodecMode,
     auth_ok_resend: Option<&[u8]>,
     ctx: &mut WorkerCtx,
@@ -2150,7 +2240,7 @@ fn run_active_full_duplex(
     };
     let mut opus_dec = OpusDecoder::new(P2P_SAMPLE_RATE as i32, P2P_CHANNELS).ok();
 
-    let active_codec = if opus_enc.is_some() {
+    let mut active_codec = if opus_enc.is_some() {
         CodecMode::Opus
     } else {
         CodecMode::Pcm16
@@ -2177,7 +2267,32 @@ fn run_active_full_duplex(
     );
     ctx.live.play_cue(AudioCue::PeerJoined);
 
+    // Post-handshake ephemeral X25519 forward-secrecy ratchet state (backward-compatible with VLK1 mobile)
+    let (eph_secret, my_eph_pub) = x25519::EphemeralSecret::generate();
+    let mut eph_secret_opt = Some(eph_secret);
+    let mut base_key_opt = Some(base_stream_key);
+    let mut initial_ratchet_tx_opt = Some(SessionCipher::new(
+        base_key_opt.as_ref().unwrap().clone_key(),
+        my_prefix,
+    ));
+    let mut initial_ratchet_rx_opt = Some(SessionCipher::new(
+        base_key_opt.as_ref().unwrap().clone_key(),
+        peer_prefix,
+    ));
+    let mut initial_ratchet_tx_seq: u64 = 10_000_000;
+    let mut last_ratchet_rx_seq: u64 = 0;
+    let mut last_ratchet_offer = Instant::now() - Duration::from_secs(1);
+    let mut pending_pfs_tx: Option<(SessionCipher, SessionCipher, SessionCipher)> = None;
+    let mut pending_pfs_rx: Option<(SessionCipher, SessionCipher, SessionCipher)> = None;
+    let mut tx_pfs_promoted = false;
+    let mut rx_pfs_promoted = false;
+
     let mut replay_window = ReplayWindow::new();
+    let mut video_replay_window = WideReplayWindow::new();
+    let mut cam_replay_window = WideReplayWindow::new();
+    let mut pfs_audio_replay = ReplayWindow::new();
+    let mut pfs_video_replay = WideReplayWindow::new();
+    let mut pfs_cam_replay = WideReplayWindow::new();
     let mut expected_rx_seq: Option<u64> = None;
 
     let mut tx_audio_seq: u64 = 1;
@@ -2191,6 +2306,7 @@ fn run_active_full_duplex(
     let mut frame_f32 = [0.0f32; P2P_FRAME_SAMPLES];
     let mut payload_buf = [0u8; P2P_FRAME_SAMPLES * 2 + 64];
     let mut wire_buf = Vec::with_capacity(P2P_FRAME_SAMPLES * 2 + 96);
+    let mut video_wire_buf = Vec::with_capacity(1400);
     let mut recv_buf = [0u8; 4096];
     let mut plaintext_buf = Vec::with_capacity(4096);
     let mut decode_f32 = [0.0f32; P2P_FRAME_SAMPLES * 2];
@@ -2198,9 +2314,25 @@ fn run_active_full_duplex(
     let session_start = Instant::now();
     let mut last_ping_sent = Instant::now() - Duration::from_secs(2);
     let mut last_meta_sent = Instant::now() - Duration::from_secs(2);
+    let mut last_net_feed = Instant::now() - Duration::from_secs(1);
     let mut last_peer_activity = Instant::now();
     let mut last_busy_reply = Instant::now() - Duration::from_secs(1);
     let mut last_sent_flags: u8 = u8::MAX;
+
+    let mut video_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut video_frame: u32 = 0;
+    let mut tx_video_seq: u64 = 1; // monotonic within active video key
+    let mut tx_video_bytes_win: u64 = 0;
+    let mut tx_video_rate_at = Instant::now();
+    let mut cam_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut cam_frame: u32 = 0;
+    let mut tx_cam_seq: u64 = 1; // monotonic within active camera key
+    let mut tx_cam_bytes_win: u64 = 0;
+    let mut tx_cam_rate_at = Instant::now();
+    let mut cam_wire_buf = Vec::with_capacity(1400);
+    let mut high_res_timer: Option<crate::screen::HighResTimerGuard> = None;
+    ctx.live.screen.set_in_call(true);
+    ctx.live.camera.set_in_call(true);
 
     while !ctx.stop.load(Ordering::Relaxed) {
         // 1. Handle live UI commands (hot-swap input/output)
@@ -2297,9 +2429,9 @@ fn run_active_full_duplex(
                 .store(pb.underruns.load(Ordering::Relaxed), Ordering::Relaxed);
         }
 
-        // 3. Receive incoming packets (bounded burst so RX never starves TX)
+        // 3. Receive incoming packets (generous burst for 1440p 60/120fps streams while remaining bounded)
         let mut peer_disconnected = false;
-        for _ in 0..16 {
+        for _ in 0..192 {
             let Ok((len, from)) = socket.recv_from(&mut recv_buf) else {
                 break;
             };
@@ -2330,17 +2462,172 @@ fn run_active_full_duplex(
                         }
                     }
                 }
+                Some(PacketType::KeyRatchet) => {
+                    let dec = initial_ratchet_rx_opt
+                        .as_ref()
+                        .and_then(|c| c.decrypt_control(pkt).ok())
+                        .or_else(|| rx_cipher.decrypt_control(pkt).ok());
+                    let Some((PacketType::KeyRatchet, rseq, pt)) = dec else {
+                        continue;
+                    };
+                    if rseq <= last_ratchet_rx_seq || pt.len() != 33 {
+                        continue;
+                    }
+                    last_ratchet_rx_seq = rseq;
+                    last_peer_activity = Instant::now();
+                    let peer_stage = pt[0];
+                    let mut peer_eph_pub = [0u8; 32];
+                    peer_eph_pub.copy_from_slice(&pt[1..33]);
+
+                    // Derive PFS subkeys once on receiving peer's authenticated X25519 public key
+                    if let (Some(eph), Some(base_sk)) = (eph_secret_opt.take(), base_key_opt.take())
+                    {
+                        if let Ok(shared) = eph.diffie_hellman(&peer_eph_pub) {
+                            let (h_pub, j_pub) = if is_host {
+                                (&my_eph_pub, &peer_eph_pub)
+                            } else {
+                                (&peer_eph_pub, &my_eph_pub)
+                            };
+                            if let (Ok((pfs_aud, pfs_vid)), Ok(pfs_cam)) = (
+                                base_sk.derive_pfs_subkeys(&shared, h_pub, j_pub),
+                                base_sk.derive_pfs_camera_subkey(&shared, h_pub, j_pub),
+                            ) {
+                                pending_pfs_tx = Some((
+                                    SessionCipher::new(pfs_aud.clone_key(), my_prefix),
+                                    SessionCipher::new(pfs_vid.clone_key(), my_prefix),
+                                    SessionCipher::new(pfs_cam.clone_key(), my_prefix),
+                                ));
+                                pending_pfs_rx = Some((
+                                    SessionCipher::new(pfs_aud, peer_prefix),
+                                    SessionCipher::new(pfs_vid, peer_prefix),
+                                    SessionCipher::new(pfs_cam, peer_prefix),
+                                ));
+                            }
+                        }
+                    }
+
+                    // Reply Ready (stage = 1) once our candidate PFS RX ciphers are armed
+                    if (pending_pfs_rx.is_some() || rx_pfs_promoted) && peer_stage == 0 {
+                        if let Some(ref init_tx) = initial_ratchet_tx_opt {
+                            let mut ack = [0u8; 33];
+                            ack[0] = 1;
+                            ack[1..33].copy_from_slice(&my_eph_pub);
+                            for _ in 0..2 {
+                                if let Ok(wire) = init_tx.encrypt_control(
+                                    PacketType::KeyRatchet,
+                                    initial_ratchet_tx_seq,
+                                    &ack,
+                                ) {
+                                    let _ = socket.send_to(&wire, peer);
+                                    initial_ratchet_tx_seq += 1;
+                                }
+                            }
+                        }
+                    }
+
+                    // Peer confirmed Ready (stage >= 1) -> safe to promote TX to X25519 PFS!
+                    if peer_stage >= 1 && !tx_pfs_promoted {
+                        if let Some((ptx, pvtx, pctx)) = pending_pfs_tx.take() {
+                            if let Some(ref init_tx) = initial_ratchet_tx_opt {
+                                let mut ack = [0u8; 33];
+                                ack[0] = 1;
+                                ack[1..33].copy_from_slice(&my_eph_pub);
+                                for _ in 0..2 {
+                                    if let Ok(wire) = init_tx.encrypt_control(
+                                        PacketType::KeyRatchet,
+                                        initial_ratchet_tx_seq,
+                                        &ack,
+                                    ) {
+                                        let _ = socket.send_to(&wire, peer);
+                                        initial_ratchet_tx_seq += 1;
+                                    }
+                                }
+                            }
+                            tx_cipher = ptx;
+                            tx_video_cipher = pvtx;
+                            tx_camera_cipher = pctx;
+                            tx_audio_seq = 1;
+                            tx_ctrl_seq = 1;
+                            tx_video_seq = 1;
+                            tx_cam_seq = 1;
+                            tx_pfs_promoted = true;
+                            ctx.telemetry.pfs_active.store(true, Ordering::Relaxed);
+                            set_p2p_state(
+                                &ctx.state,
+                                P2pCallState::InCall {
+                                    peer_addr: peer_display.clone(),
+                                    fingerprint: tx_cipher.fingerprint().to_string(),
+                                    codec: active_codec,
+                                },
+                            );
+                        }
+                    }
+                }
                 Some(PacketType::Audio) => {
                     let Ok(hdr) = SessionCipher::peek_audio_header(pkt) else {
                         continue;
                     };
-                    if replay_window.check(hdr.seq) != ReplayCheck::Accept {
-                        continue;
+                    let mut vhdr_opt = None;
+                    if replay_window.check(hdr.seq) == ReplayCheck::Accept {
+                        if let Ok(vhdr) = rx_cipher.decrypt_audio_into(pkt, &mut plaintext_buf) {
+                            replay_window.commit(vhdr.seq);
+                            vhdr_opt = Some(vhdr);
+                        }
                     }
-                    let Ok(vhdr) = rx_cipher.decrypt_audio_into(pkt, &mut plaintext_buf) else {
+                    // Check candidate PFS RX cipher during the 1-RTT ratchet transition
+                    if vhdr_opt.is_none() {
+                        if let Some((ref cand_aud, _, _)) = pending_pfs_rx {
+                            if pfs_audio_replay.check(hdr.seq) == ReplayCheck::Accept {
+                                if let Ok(vhdr) =
+                                    cand_aud.decrypt_audio_into(pkt, &mut plaintext_buf)
+                                {
+                                    pfs_audio_replay.commit(vhdr.seq);
+                                    vhdr_opt = Some(vhdr);
+                                    let (new_aud, new_vid, new_cam) =
+                                        pending_pfs_rx.take().unwrap();
+                                    rx_cipher = new_aud;
+                                    rx_video_cipher = new_vid;
+                                    rx_camera_cipher = new_cam;
+                                    replay_window = std::mem::take(&mut pfs_audio_replay);
+                                    video_replay_window = std::mem::take(&mut pfs_video_replay);
+                                    cam_replay_window = std::mem::take(&mut pfs_cam_replay);
+                                    expected_rx_seq = None;
+                                    last_ping_rx_seq = 0;
+                                    last_pong_rx_seq = 0;
+                                    last_meta_rx_seq = 0;
+                                    rx_pfs_promoted = true;
+                                    initial_ratchet_rx_opt = None;
+                                    if !tx_pfs_promoted {
+                                        if let Some((ptx, pvtx, pctx)) = pending_pfs_tx.take() {
+                                            tx_cipher = ptx;
+                                            tx_video_cipher = pvtx;
+                                            tx_camera_cipher = pctx;
+                                            tx_audio_seq = 1;
+                                            tx_ctrl_seq = 1;
+                                            tx_video_seq = 1;
+                                            tx_cam_seq = 1;
+                                            tx_pfs_promoted = true;
+                                            ctx.telemetry.pfs_active.store(true, Ordering::Relaxed);
+                                            set_p2p_state(
+                                                &ctx.state,
+                                                P2pCallState::InCall {
+                                                    peer_addr: peer_display.clone(),
+                                                    fingerprint: tx_cipher
+                                                        .fingerprint()
+                                                        .to_string(),
+                                                    codec: active_codec,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    initial_ratchet_tx_opt = None;
+                                }
+                            }
+                        }
+                    }
+                    let Some(vhdr) = vhdr_opt else {
                         continue;
                     };
-                    replay_window.commit(vhdr.seq);
                     last_peer_activity = Instant::now();
                     ctx.telemetry
                         .packets_received
@@ -2375,6 +2662,24 @@ fn run_active_full_duplex(
                             continue;
                         }
                     } else {
+                        // Peer (e.g. Android client) is sending PCM16; automatically match PCM16 TX so audio works both ways!
+                        if active_codec == CodecMode::Opus {
+                            active_codec = CodecMode::Pcm16;
+                            opus_enc = None;
+                            emit_p2p_banner(
+                                &ctx.banner,
+                                BannerLevel::Info,
+                                "Peer uses PCM16 — switched call audio to PCM16 automatically.",
+                            );
+                            set_p2p_state(
+                                &ctx.state,
+                                P2pCallState::InCall {
+                                    peer_addr: peer_display.clone(),
+                                    fingerprint: tx_cipher.fingerprint().to_string(),
+                                    codec: active_codec,
+                                },
+                            );
+                        }
                         let count = (plaintext_buf.len() / 2).min(decode_f32.len());
                         for i in 0..count {
                             let s = i16::from_le_bytes([
@@ -2396,8 +2701,13 @@ fn run_active_full_duplex(
                     }
                 }
                 Some(PacketType::Ping) => {
-                    if let Ok((PacketType::Ping, pseq, pt)) = rx_cipher.decrypt_control(pkt) {
-                        if pseq > last_ping_rx_seq {
+                    let dec = rx_cipher.decrypt_control(pkt).ok().or_else(|| {
+                        pending_pfs_rx
+                            .as_ref()
+                            .and_then(|(c, _, _)| c.decrypt_control(pkt).ok())
+                    });
+                    if let Some((PacketType::Ping, pseq, pt)) = dec {
+                        if pseq > last_ping_rx_seq || pseq == 1 {
                             last_ping_rx_seq = pseq;
                             last_peer_activity = Instant::now();
                             if let Ok(pong) =
@@ -2410,15 +2720,23 @@ fn run_active_full_duplex(
                     }
                 }
                 Some(PacketType::Pong) => {
-                    if let Ok((PacketType::Pong, pseq, pt)) = rx_cipher.decrypt_control(pkt) {
-                        if pseq <= last_pong_rx_seq || pt.len() < 8 {
+                    let dec = rx_cipher.decrypt_control(pkt).ok().or_else(|| {
+                        pending_pfs_rx
+                            .as_ref()
+                            .and_then(|(c, _, _)| c.decrypt_control(pkt).ok())
+                    });
+                    if let Some((PacketType::Pong, pseq, pt)) = dec {
+                        if (pseq <= last_pong_rx_seq && pseq != 1) || pt.len() < 8 {
                             continue;
                         }
                         if let Ok(arr) = pt[0..8].try_into() {
                             let sent_us = u64::from_le_bytes(arr);
-                            if !pending_ping_ts.contains(&sent_us) {
+                            let Some(slot) =
+                                pending_ping_ts.iter_mut().find(|t| **t == sent_us && sent_us > 0)
+                            else {
                                 continue;
-                            }
+                            };
+                            *slot = 0;
                             last_pong_rx_seq = pseq;
                             last_peer_activity = Instant::now();
                             let now_us = session_start.elapsed().as_micros() as u64;
@@ -2428,8 +2746,13 @@ fn run_active_full_duplex(
                     }
                 }
                 Some(PacketType::P2pMeta) => {
-                    if let Ok((PacketType::P2pMeta, mseq, pt)) = rx_cipher.decrypt_control(pkt) {
-                        if mseq <= last_meta_rx_seq {
+                    let dec = rx_cipher.decrypt_control(pkt).ok().or_else(|| {
+                        pending_pfs_rx
+                            .as_ref()
+                            .and_then(|(c, _, _)| c.decrypt_control(pkt).ok())
+                    });
+                    if let Some((PacketType::P2pMeta, mseq, pt)) = dec {
+                        if mseq <= last_meta_rx_seq && mseq != 1 {
                             continue;
                         }
                         last_meta_rx_seq = mseq;
@@ -2447,7 +2770,90 @@ fn run_active_full_duplex(
                         }
                     }
                 }
-                Some(PacketType::Disconnect) if rx_cipher.decrypt_control(pkt).is_ok() => {
+                Some(PacketType::Video) => {
+                    let Ok(vseq) = SessionCipher::peek_video_seq(pkt) else {
+                        continue;
+                    };
+                    let mut decrypted = false;
+                    if video_replay_window.check(vseq) == ReplayCheck::Accept
+                        && rx_video_cipher
+                            .decrypt_video_into(pkt, &mut plaintext_buf)
+                            .is_ok()
+                    {
+                        video_replay_window.commit(vseq);
+                        decrypted = true;
+                    } else if let Some((_, ref cand_vid, _)) = pending_pfs_rx {
+                        if pfs_video_replay.check(vseq) == ReplayCheck::Accept
+                            && cand_vid.decrypt_video_into(pkt, &mut plaintext_buf).is_ok()
+                        {
+                            pfs_video_replay.commit(vseq);
+                            decrypted = true;
+                            let (new_aud, new_vid, new_cam) = pending_pfs_rx.take().unwrap();
+                            rx_cipher = new_aud;
+                            rx_video_cipher = new_vid;
+                            rx_camera_cipher = new_cam;
+                            replay_window = std::mem::take(&mut pfs_audio_replay);
+                            video_replay_window = std::mem::take(&mut pfs_video_replay);
+                            cam_replay_window = std::mem::take(&mut pfs_cam_replay);
+                            expected_rx_seq = None;
+                            last_ping_rx_seq = 0;
+                            last_pong_rx_seq = 0;
+                            last_meta_rx_seq = 0;
+                            rx_pfs_promoted = true;
+                            initial_ratchet_rx_opt = None;
+                        }
+                    }
+                    if decrypted {
+                        last_peer_activity = Instant::now();
+                        ctx.live.screen.receive(&plaintext_buf);
+                    }
+                }
+                Some(PacketType::Camera) => {
+                    let Ok(cseq) = SessionCipher::peek_camera_seq(pkt) else {
+                        continue;
+                    };
+                    let mut decrypted = false;
+                    if cam_replay_window.check(cseq) == ReplayCheck::Accept
+                        && rx_camera_cipher
+                            .decrypt_camera_into(pkt, &mut plaintext_buf)
+                            .is_ok()
+                    {
+                        cam_replay_window.commit(cseq);
+                        decrypted = true;
+                    } else if let Some((_, _, ref cand_cam)) = pending_pfs_rx {
+                        if pfs_cam_replay.check(cseq) == ReplayCheck::Accept
+                            && cand_cam
+                                .decrypt_camera_into(pkt, &mut plaintext_buf)
+                                .is_ok()
+                        {
+                            pfs_cam_replay.commit(cseq);
+                            decrypted = true;
+                            let (new_aud, new_vid, new_cam) = pending_pfs_rx.take().unwrap();
+                            rx_cipher = new_aud;
+                            rx_video_cipher = new_vid;
+                            rx_camera_cipher = new_cam;
+                            replay_window = std::mem::take(&mut pfs_audio_replay);
+                            video_replay_window = std::mem::take(&mut pfs_video_replay);
+                            cam_replay_window = std::mem::take(&mut pfs_cam_replay);
+                            expected_rx_seq = None;
+                            last_ping_rx_seq = 0;
+                            last_pong_rx_seq = 0;
+                            last_meta_rx_seq = 0;
+                            rx_pfs_promoted = true;
+                            initial_ratchet_rx_opt = None;
+                        }
+                    }
+                    if decrypted {
+                        last_peer_activity = Instant::now();
+                        ctx.live.camera.receive(&plaintext_buf);
+                    }
+                }
+                Some(PacketType::Disconnect)
+                    if rx_cipher.decrypt_control(pkt).is_ok()
+                        || pending_pfs_rx
+                            .as_ref()
+                            .is_some_and(|(c, _, _)| c.decrypt_control(pkt).is_ok()) =>
+                {
                     emit_p2p_banner(
                         &ctx.banner,
                         BannerLevel::Info,
@@ -2462,6 +2868,51 @@ fn run_active_full_duplex(
 
         if peer_disconnected {
             break;
+        }
+
+        // Drive ephemeral X25519 PFS key exchange during first 4 seconds; wipe secrets on completion/timeout
+        if !tx_pfs_promoted {
+            if session_start.elapsed() <= Duration::from_secs(4) {
+                if last_ratchet_offer.elapsed() >= Duration::from_millis(240) {
+                    if let Some(ref init_tx) = initial_ratchet_tx_opt {
+                        let mut offer = [0u8; 33];
+                        offer[0] = if pending_pfs_rx.is_some() || rx_pfs_promoted {
+                            1
+                        } else {
+                            0
+                        };
+                        offer[1..33].copy_from_slice(&my_eph_pub);
+                        if let Ok(wire) = init_tx.encrypt_control(
+                            PacketType::KeyRatchet,
+                            initial_ratchet_tx_seq,
+                            &offer,
+                        ) {
+                            let _ = socket.send_to(&wire, peer);
+                            initial_ratchet_tx_seq += 1;
+                        }
+                    }
+                    last_ratchet_offer = Instant::now();
+                }
+            } else {
+                // Legacy / mobile VLK1 peer that ignores 0x17: wipe ephemeral material cleanly
+                eph_secret_opt = None;
+                base_key_opt = None;
+                initial_ratchet_tx_opt = None;
+                initial_ratchet_rx_opt = None;
+                pending_pfs_tx = None;
+                pending_pfs_rx = None;
+            }
+        } else if rx_pfs_promoted && initial_ratchet_tx_opt.is_some() {
+            initial_ratchet_tx_opt = None;
+            initial_ratchet_rx_opt = None;
+        }
+
+        // Feed live RTT & packet-loss metrics into screen-sharing 120 FPS eligibility gate
+        if last_net_feed.elapsed() >= Duration::from_millis(250) {
+            ctx.live
+                .screen
+                .update_network_metrics(ctx.telemetry.rtt_ms(), ctx.telemetry.packet_loss_pct());
+            last_net_feed = Instant::now();
         }
 
         // 4. Send Ping keepalive every 1 second & check 8-second peer timeout
@@ -2539,15 +2990,247 @@ fn run_active_full_duplex(
                         ctx.telemetry.packets_sent.fetch_add(1, Ordering::Relaxed);
                         sent_audio = true;
                     }
-                    tx_audio_seq = tx_audio_seq.saturating_add(1);
+                    if let Some(next_seq) = tx_audio_seq.checked_add(1) {
+                        tx_audio_seq = next_seq;
+                    } else {
+                        emit_p2p_banner(
+                            &ctx.banner,
+                            BannerLevel::Warning,
+                            "Audio sequence counter exhausted; reconnect to re-key.",
+                        );
+                        break;
+                    }
                 }
             }
         }
 
+        // 7. Encrypted Screen Share: domain-separated video cipher + paced high-FPS chunk transmitter
+        let mut nonce_exhausted = false;
+        while let Some(stop_pkt) = ctx.live.screen.take_stop_packet() {
+            video_queue.clear();
+            if tx_video_cipher
+                .encrypt_video_into(tx_video_seq, &stop_pkt, &mut video_wire_buf)
+                .is_ok()
+            {
+                let _ = socket.send_to(&video_wire_buf, peer);
+                match tx_video_seq.checked_add(1) {
+                    Some(n) => tx_video_seq = n,
+                    None => {
+                        nonce_exhausted = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !nonce_exhausted {
+            if let Some(fb_pkt) = ctx.live.screen.poll_outgoing_feedback() {
+                if tx_video_cipher
+                    .encrypt_video_into(tx_video_seq, &fb_pkt, &mut video_wire_buf)
+                    .is_ok()
+                {
+                    let _ = socket.send_to(&video_wire_buf, peer);
+                    match tx_video_seq.checked_add(1) {
+                        Some(n) => tx_video_seq = n,
+                        None => nonce_exhausted = true,
+                    }
+                }
+            }
+        }
+        if nonce_exhausted {
+            emit_p2p_banner(
+                &ctx.banner,
+                BannerLevel::Warning,
+                "Video sequence counter exhausted; reconnect to re-key.",
+            );
+            break;
+        }
+
+        let sharing_now = ctx.live.screen.is_sharing();
+        if !sharing_now {
+            video_queue.clear();
+        } else {
+            // Pull next encoded frame; if previous frame still had straggler chunks queued, drop stale tail
+            // so live 60/120 FPS screen sharing never accumulates latency!
+            if let Some(frame) = ctx.live.screen.take_outgoing() {
+                video_queue.clear();
+                video_frame = video_frame.wrapping_add(1).max(1);
+                if video_frame == u32::MAX {
+                    video_frame = 1;
+                }
+                video_queue.extend(crate::screen::split_frame(
+                    video_frame,
+                    frame.width,
+                    frame.height,
+                    frame.fps_hint,
+                    frame.flags,
+                    frame.quality,
+                    &frame.jpeg,
+                ));
+            }
+        }
+
+        let chunk_burst = if video_queue.len() > 64 {
+            32
+        } else if video_queue.len() > 24 {
+            20
+        } else {
+            12
+        };
+        let mut sent_video = false;
+        for _ in 0..chunk_burst {
+            let Some(chunk) = video_queue.pop_front() else {
+                break;
+            };
+            if tx_video_cipher
+                .encrypt_video_into(tx_video_seq, &chunk, &mut video_wire_buf)
+                .is_ok()
+            {
+                if socket.send_to(&video_wire_buf, peer).is_ok() {
+                    tx_video_bytes_win += video_wire_buf.len() as u64;
+                    sent_video = true;
+                }
+                if let Some(n) = tx_video_seq.checked_add(1) {
+                    tx_video_seq = n;
+                } else {
+                    nonce_exhausted = true;
+                    break;
+                }
+            }
+        }
+        if nonce_exhausted {
+            emit_p2p_banner(
+                &ctx.banner,
+                BannerLevel::Warning,
+                "Video sequence counter exhausted; reconnect to re-key.",
+            );
+            break;
+        }
+
+        let rate_dt = tx_video_rate_at.elapsed().as_secs_f32();
+        if rate_dt >= 0.45 {
+            let kbps = if sharing_now {
+                (tx_video_bytes_win as f32 * 8.0) / (rate_dt * 1000.0)
+            } else {
+                0.0
+            };
+            ctx.live.screen.set_tx_bitrate_kbps(kbps);
+            tx_video_bytes_win = 0;
+            tx_video_rate_at = Instant::now();
+        }
+
+        // 8. Encrypted Camera: crisp high-quality domain-separated camera cipher
+        while let Some(stop_pkt) = ctx.live.camera.take_stop_packet() {
+            cam_queue.clear();
+            if tx_camera_cipher
+                .encrypt_camera_into(tx_cam_seq, &stop_pkt, &mut cam_wire_buf)
+                .is_ok()
+            {
+                let _ = socket.send_to(&cam_wire_buf, peer);
+                match tx_cam_seq.checked_add(1) {
+                    Some(n) => tx_cam_seq = n,
+                    None => {
+                        nonce_exhausted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if nonce_exhausted {
+            emit_p2p_banner(
+                &ctx.banner,
+                BannerLevel::Warning,
+                "Camera sequence counter exhausted; reconnect to re-key.",
+            );
+            break;
+        }
+
+        let cam_on = ctx.live.camera.is_broadcasting();
+        if !cam_on {
+            cam_queue.clear();
+        } else if let Some(frame) = ctx.live.camera.take_outgoing() {
+            cam_queue.clear();
+            cam_frame = cam_frame.wrapping_add(1).max(1);
+            cam_queue.extend(crate::camera::split_cam_frame(
+                cam_frame,
+                frame.width,
+                frame.height,
+                frame.fps_hint,
+                frame.flags,
+                frame.quality,
+                &frame.jpeg,
+            ));
+        }
+
+        let cam_burst = if cam_queue.len() > 64 {
+            28
+        } else if cam_queue.len() > 24 {
+            18
+        } else {
+            10
+        };
+        let mut sent_cam = false;
+        for _ in 0..cam_burst {
+            let Some(chunk) = cam_queue.pop_front() else {
+                break;
+            };
+            if tx_camera_cipher
+                .encrypt_camera_into(tx_cam_seq, &chunk, &mut cam_wire_buf)
+                .is_ok()
+            {
+                if socket.send_to(&cam_wire_buf, peer).is_ok() {
+                    tx_cam_bytes_win += cam_wire_buf.len() as u64;
+                    sent_cam = true;
+                }
+                if let Some(n) = tx_cam_seq.checked_add(1) {
+                    tx_cam_seq = n;
+                } else {
+                    nonce_exhausted = true;
+                    break;
+                }
+            }
+        }
+        if nonce_exhausted {
+            emit_p2p_banner(
+                &ctx.banner,
+                BannerLevel::Warning,
+                "Camera sequence counter exhausted; reconnect to re-key.",
+            );
+            break;
+        }
+
+        let cam_dt = tx_cam_rate_at.elapsed().as_secs_f32();
+        if cam_dt >= 0.45 {
+            let kbps = if cam_on {
+                (tx_cam_bytes_win as f32 * 8.0) / (cam_dt * 1000.0)
+            } else {
+                0.0
+            };
+            ctx.live.camera.set_tx_bitrate_kbps(kbps);
+            tx_cam_bytes_win = 0;
+            tx_cam_rate_at = Instant::now();
+        }
+
+        let video_active =
+            sharing_now || !video_queue.is_empty() || cam_on || !cam_queue.is_empty();
+        if video_active && high_res_timer.is_none() {
+            high_res_timer = Some(crate::screen::HighResTimerGuard::acquire());
+        } else if !video_active && high_res_timer.is_some() {
+            high_res_timer = None;
+        }
+
         if !sent_audio {
-            thread::sleep(Duration::from_millis(2));
+            if !video_queue.is_empty() || sent_video || !cam_queue.is_empty() || sent_cam {
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
         }
     }
+
+    drop(high_res_timer);
+    ctx.live.screen.set_in_call(false);
+    ctx.live.camera.set_in_call(false);
 
     // Send clean Disconnect burst & zeroize ciphers on drop
     if let Ok(disc) = tx_cipher.encrypt_control(PacketType::Disconnect, tx_ctrl_seq, b"BYE!") {
@@ -2556,6 +3239,10 @@ fn run_active_full_duplex(
         }
     }
 
+    drop(tx_camera_cipher);
+    drop(rx_camera_cipher);
+    drop(tx_video_cipher);
+    drop(rx_video_cipher);
     drop(tx_cipher);
     drop(rx_cipher);
 }

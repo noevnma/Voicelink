@@ -19,3 +19,15 @@ desktop.ini
 *.swp
 *.swo
 *.log
+# Pure-Kotlin Android build & signing secrets
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/local.properties
+android/keystore.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+*.exe

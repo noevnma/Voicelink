@@ -2326,8 +2326,8 @@ pub fn render_security_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalet
         setting_row(
             ui,
             p,
-            "System Tray Background Mode",
-            "Allows hiding VoiceLink to the Windows notification area while streaming",
+            "Close Button Hides to Tray",
+            "When ON, clicking × keeps VoiceLink running in the notification area instead of exiting",
             50.0,
             |ui, _| {
                 if toggle_switch(ui, p, &mut app.config.minimize_to_tray).changed() {
@@ -2372,6 +2372,70 @@ pub fn render_security_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalet
 // ============================================================================
 
 pub fn render_diagnostics_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalette) {
+    if app.p2p_call.is_active() {
+        let pt = &app.p2p_call.telemetry;
+        let p_rtt = pt.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0;
+        let p_sent = pt.packets_sent.load(Ordering::Relaxed);
+        let p_recv = pt.packets_received.load(Ordering::Relaxed);
+        let p_lost = pt.packets_lost.load(Ordering::Relaxed);
+        let p_pfs = pt.pfs_active.load(Ordering::Relaxed);
+        let scr_rx_fps = app.p2p_call.live.screen.measured_rx_fps();
+        let scr_tx_fps = app.p2p_call.live.screen.measured_tx_fps();
+        let scr_rx_mbps = app.p2p_call.live.screen.rx_bitrate_mbps();
+        let scr_tx_mbps = app.p2p_call.live.screen.tx_bitrate_mbps();
+        let cam_rx_fps = app.p2p_call.live.camera.measured_rx_fps();
+        let cam_tx_fps = app.p2p_call.live.camera.measured_tx_fps();
+        let cam_rx_mbps = app.p2p_call.live.camera.rx_bitrate_mbps();
+        let cam_tx_mbps = app.p2p_call.live.camera.tx_bitrate_mbps();
+
+        section_label(
+            ui,
+            p,
+            if p_pfs {
+                "LIVE P2P CALL TELEMETRY (CHACHA20-POLY1305 + X25519 PFS)"
+            } else {
+                "LIVE P2P CALL TELEMETRY (CHACHA20-POLY1305)"
+            },
+        );
+        ui.add_space(6.0);
+        ui.columns(3, |cols| {
+            kpi_stat_card(
+                &mut cols[0],
+                p,
+                "P2P RTT / PING",
+                &format!("{p_rtt:.1} ms"),
+                "Encrypted P2P keepalive",
+                if p_rtt > 80.0 { p.amber } else { p.emerald },
+            );
+            kpi_stat_card(
+                &mut cols[1],
+                p,
+                "P2P PACKETS",
+                &format!("{p_sent} / {p_recv}"),
+                &format!("Sent / Recv (Lost: {p_lost})"),
+                if p_lost > 100 { p.amber } else { p.accent },
+            );
+            kpi_stat_card(
+                &mut cols[2],
+                p,
+                "VIDEO / CAM LIVE",
+                &if scr_tx_fps > 0.5 || scr_rx_fps > 0.5 {
+                    format!("{:.0} FPS", scr_tx_fps.max(scr_rx_fps))
+                } else if cam_tx_fps > 0.5 || cam_rx_fps > 0.5 {
+                    format!("{:.0} FPS", cam_tx_fps.max(cam_rx_fps))
+                } else {
+                    "Idle".to_string()
+                },
+                &format!(
+                    "Scr {:.1}/{:.1} Mbps • Cam {:.1}/{:.1}",
+                    scr_tx_mbps, scr_rx_mbps, cam_tx_mbps, cam_rx_mbps
+                ),
+                p.emerald,
+            );
+        });
+        ui.add_space(14.0);
+    }
+
     let t = &app.session.telemetry;
     let latency = t.latency_ms();
     let rtt = t.rtt_ms();

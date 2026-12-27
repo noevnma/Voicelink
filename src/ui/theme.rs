@@ -424,9 +424,12 @@ pub fn studio_banner(ui: &mut Ui, p: &StudioPalette, level: &BannerLevel, messag
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("×").size(15.0).color(p.text_muted))
-                                .frame(false),
+                            egui::Button::new(RichText::new("×").size(16.0).color(p.text_muted))
+                                .frame(false)
+                                .min_size(Vec2::splat(22.0)),
                         )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Dismiss")
                         .clicked()
                     {
                         dismissed = true;

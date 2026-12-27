@@ -7,7 +7,7 @@ use crate::crypto::{
 use crate::dsp::SharedDspState;
 use ringbuf::traits::{Consumer, Observer, Producer};
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::collections::{HashMap, VecDeque};
 use std::net::{
     IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket,
@@ -237,6 +237,12 @@ impl SessionManager {
         }
 
         self.clear_banner();
+        if password.trim().len() < 10 {
+            self.set_banner(
+                BannerLevel::Warning,
+                "Short passphrase (<10 chars) is vulnerable to offline guessing. Use 12+ characters for strong security.",
+            );
+        }
         self.telemetry.reset_session(cfg.jitter_target_packets);
         self.stop_flag.store(false, Ordering::SeqCst);
         set_state(&self.state, ConnectionState::Starting);
@@ -363,6 +369,22 @@ pub(crate) fn adapt_target_for_socket(addr: SocketAddr, socket_is_v6: bool) -> O
                 .ip()
                 .to_ipv4_mapped()
                 .map(|v4| SocketAddr::V4(SocketAddrV4::new(v4, v6.port()))),
+        }
+    }
+}
+
+/// Expand OS UDP socket buffers for P2P calls carrying high-bitrate encrypted 1440p 60/120fps video
+/// alongside real-time voice so bursty video frames never drop inside the kernel UDP queue.
+pub(crate) fn tune_udp_socket_for_high_throughput(udp: &UdpSocket) {
+    let sock = SockRef::from(udp);
+    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
         }
     }
 }
@@ -1171,6 +1193,7 @@ fn run_client_session(
     };
 
     const MAX_PENDING_HANDSHAKES: usize = 256;
+    const MAX_PENDING_PER_IP: usize = 4;
     let mut rate_limiter = AuthRateLimiter::default();
     let mut pending: HashMap<SocketAddr, PendingChallenge> = HashMap::new();
     let mut last_pending_prune = Instant::now();
@@ -1232,10 +1255,19 @@ fn run_client_session(
                     continue;
                 }
 
-                // Bound pending handshake table against spoofed-IP UDP Hello floods
-                if !pending.contains_key(&src) && pending.len() >= MAX_PENDING_HANDSHAKES {
-                    pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+                // Bound pending handshake table globally and per source IP against UDP Hello floods
+                if !pending.contains_key(&src) {
                     if pending.len() >= MAX_PENDING_HANDSHAKES {
+                        pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+                        if pending.len() >= MAX_PENDING_HANDSHAKES {
+                            continue;
+                        }
+                    }
+                    let same_ip_count = pending
+                        .keys()
+                        .filter(|addr| addr.ip() == src.ip())
+                        .count();
+                    if same_ip_count >= MAX_PENDING_PER_IP {
                         continue;
                     }
                 }

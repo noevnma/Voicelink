@@ -2239,6 +2239,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4520,7 +4522,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicelink"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -4529,6 +4531,7 @@ dependencies = [
  "eframe",
  "egui",
  "igd-next",
+ "image",
  "keyring",
  "local-ip-address",
  "mdns-sd",

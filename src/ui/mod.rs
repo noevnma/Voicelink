@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 #[cfg(any(windows, target_os = "macos"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 #[cfg(any(windows, target_os = "macos"))]
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +222,17 @@ impl VoiceLinkApp {
         self.output_devices = list_output_devices();
     }
 
+    pub fn native_hwnd(&self) -> Option<usize> {
+        #[cfg(windows)]
+        {
+            self.win_hwnd.map(|h| h as usize)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Mark configuration dirty; flushed to disk after a short debounce so dragging
     /// sliders/faders never rewrites `config.toml` every frame.
     pub fn save_config_quiet(&self) {
@@ -324,6 +335,7 @@ impl VoiceLinkApp {
                     windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
                 );
             }
+            ctx.request_repaint();
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -914,6 +926,9 @@ impl VoiceLinkApp {
 
 impl eframe::App for VoiceLinkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.p2p_call.live.screen.set_repaint_ctx(ctx.clone());
+        self.p2p_call.live.camera.set_repaint_ctx(ctx.clone());
+
         if self.quit_requested.load(Ordering::Relaxed) {
             self.p2p_call.mic_test.stop();
             self.p2p_call.leave_call();
@@ -957,7 +972,14 @@ impl eframe::App for VoiceLinkApp {
             self.session.set_banner(lvl, msg);
         }
 
-        if self.session.is_running()
+        let video_live = self.p2p_call.live.screen.is_sharing()
+            || self.p2p_call.live.screen.has_active_video_stage()
+            || self.p2p_call.live.camera.is_capturing()
+            || self.p2p_call.live.camera.latest_peer_frame().is_some();
+
+        if video_live {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        } else if self.session.is_running()
             || self.config.ptt_enabled
             || self.ping_in_progress.load(Ordering::Relaxed)
             || self.p2p_call.is_active()
@@ -976,6 +998,8 @@ impl eframe::App for VoiceLinkApp {
             self.applied_theme = Some(self.config.theme);
         }
         let palette = self.cached_palette;
+
+        p2p_page::render_popout_stream_window(self, ctx, &palette);
 
         self.render_top_bar(ctx, &palette);
         if self.config.ui_mode != UiMode::P2pCall {
@@ -1090,6 +1114,7 @@ fn setup_system_tray(
     let icon = build_tray_rgba_icon()?;
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("VoiceLink — Encrypted Low-Latency Mic")
         .with_icon(icon)
         .build()
@@ -1100,15 +1125,14 @@ fn setup_system_tray(
             #[cfg(windows)]
             if let Some(hwnd) = win_hwnd {
                 unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        hwnd as _,
-                        windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                    );
-                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        hwnd as _,
-                        windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                    );
-                    windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as _);
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+                    };
+                    ShowWindow(hwnd as _, SW_SHOW);
+                    if IsIconic(hwnd as _) != 0 {
+                        ShowWindow(hwnd as _, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd as _);
                 }
             }
             egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1119,9 +1143,17 @@ fn setup_system_tray(
 
         while !stop_flag.load(Ordering::Relaxed) {
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                // Only restore on LEFT-click release or double-click so right-click menu never loses focus!
                 if matches!(
                     ev,
-                    TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    }
                 ) {
                     restore_window();
                 }

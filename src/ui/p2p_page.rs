@@ -1,8 +1,17 @@
-use crate::config::{CodecMode, P2pCallRole};
+use crate::camera::{
+    list_cameras, pick_custom_background_image, CameraDeviceInfo, CameraSettings, DecodedCamFrame,
+};
+use crate::config::{
+    CameraBgMode, CameraResPreset, CodecMode, P2pCallRole, ScreenFpsPreset, ScreenResPreset,
+};
 use crate::crypto::generate_passphrase;
 use crate::network::BannerLevel;
 use crate::p2p_call::{
     build_invite_link, parse_invite_link, HotkeyRecordResult, P2pCallState, SignalQuality,
+};
+use crate::screen::{
+    list_capturable_windows, list_monitors, CaptureTarget, DecodedStreamFrame, MonitorInfo,
+    ScreenStreamSettings, WindowInfo, ZoomRoiCache,
 };
 use crate::ui::icons::{icon_widget, paint_icon, FluentIcon};
 use crate::ui::theme::{
@@ -13,8 +22,9 @@ use crate::ui::VoiceLinkApp;
 use crate::upnp::UpnpManager;
 use egui::{
     pos2, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, Pos2,
-    Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
 };
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -23,7 +33,27 @@ use zeroize::Zeroizing;
 pub enum DockPopover {
     InputMenu,
     OutputMenu,
+    ScreenShare,
+    Camera,
     VoiceSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PinnedTarget {
+    #[default]
+    None,
+    SelfVoice,
+    PeerVoice,
+    PeerScreen,
+    SelfScreen,
+    PeerCam,
+    SelfCam,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenSourceTab {
+    Displays,
+    CustomWindow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +73,30 @@ pub struct P2pUiState {
     pub smooth_local_vu: f32,
     pub smooth_peer_vu: f32,
     pub smooth_vad_db: f32,
+
+    // Pinning + Screen Share Zoom / Enhancement state
+    pub pinned: PinnedTarget,
+    pub screen_zoom: f32,
+    pub screen_pan_x: f32,
+    pub screen_pan_y: f32,
+    pub zoom_roi_cache: ZoomRoiCache,
+
+    // Encrypted Screen Share UI state
+    pub screen_source_tab: ScreenSourceTab,
+    pub selected_target: CaptureTarget,
+    pub cached_monitors: Vec<MonitorInfo>,
+    pub cached_windows: Vec<WindowInfo>,
+    pub window_filter: String,
+    pub stage_focus_mode: bool,
+    pub stage_popout: bool,
+    pub prefer_self_preview: bool,
+    pub peer_stream_tex: Option<(u32, TextureHandle)>,
+    pub self_preview_tex: Option<(u32, TextureHandle)>,
+
+    // Encrypted Crisp Camera UI state
+    pub cached_cameras: Vec<CameraDeviceInfo>,
+    pub peer_cam_tex: Option<(u32, TextureHandle)>,
+    pub self_cam_tex: Option<(u32, TextureHandle)>,
 }
 
 impl P2pUiState {
@@ -58,6 +112,48 @@ impl P2pUiState {
             smooth_local_vu: 0.0,
             smooth_peer_vu: 0.0,
             smooth_vad_db: -60.0,
+            pinned: PinnedTarget::None,
+            screen_zoom: 1.0,
+            screen_pan_x: 0.0,
+            screen_pan_y: 0.0,
+            zoom_roi_cache: ZoomRoiCache::default(),
+            screen_source_tab: ScreenSourceTab::Displays,
+            selected_target: CaptureTarget::default(),
+            cached_monitors: list_monitors(),
+            cached_windows: Vec::new(),
+            window_filter: String::new(),
+            stage_focus_mode: false,
+            stage_popout: false,
+            prefer_self_preview: false,
+            peer_stream_tex: None,
+            self_preview_tex: None,
+            cached_cameras: list_cameras(),
+            peer_cam_tex: None,
+            self_cam_tex: None,
+        }
+    }
+
+    pub fn refresh_capture_sources(&mut self, exclude_hwnd: Option<usize>) {
+        self.cached_monitors = list_monitors();
+        self.cached_windows = list_capturable_windows(exclude_hwnd);
+    }
+
+    pub fn refresh_cameras(&mut self) {
+        self.cached_cameras = list_cameras();
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.screen_zoom = 1.0;
+        self.screen_pan_x = 0.0;
+        self.screen_pan_y = 0.0;
+        self.zoom_roi_cache.clear();
+    }
+
+    pub fn toggle_pin(&mut self, target: PinnedTarget) {
+        if self.pinned == target {
+            self.pinned = PinnedTarget::None;
+        } else {
+            self.pinned = target;
         }
     }
 
@@ -137,10 +233,38 @@ pub fn render_p2p_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalette) {
         }
         ui.add_space(10.0);
     }
+    if let Some(screen_err) = app.p2p_call.live.screen.last_error() {
+        if studio_banner(ui, p, &BannerLevel::Warning, &screen_err) {
+            app.p2p_call.live.screen.clear_error();
+        }
+        ui.add_space(10.0);
+    }
+    if let Some(cam_err) = app.p2p_call.live.camera.last_error() {
+        if studio_banner(ui, p, &BannerLevel::Warning, &cam_err) {
+            app.p2p_call.live.camera.clear_error();
+        }
+        ui.add_space(10.0);
+    }
+
+    // Stop camera private preview automatically when user closes Camera popover
+    if app.p2p_ui.active_popover != Some(DockPopover::Camera)
+        && !app.p2p_call.live.camera.is_broadcasting()
+        && app.p2p_call.live.camera.is_capturing()
+    {
+        app.p2p_call.live.camera.stop_preview_if_not_broadcasting();
+    }
 
     match app.p2p_call.state() {
         P2pCallState::Idle => {
             app.p2p_ui.active_popover = None;
+            app.p2p_ui.stage_focus_mode = false;
+            app.p2p_ui.stage_popout = false;
+            app.p2p_ui.pinned = PinnedTarget::None;
+            app.p2p_ui.reset_zoom();
+            app.p2p_ui.peer_stream_tex = None;
+            app.p2p_ui.self_preview_tex = None;
+            app.p2p_ui.peer_cam_tex = None;
+            app.p2p_ui.self_cam_tex = None;
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
@@ -276,9 +400,10 @@ fn render_lobby_view(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalette) {
                                 .color(p.text_muted),
                         );
                         ui.horizontal(|ui| {
-                            let paste_w = 72.0;
+                            let port_w = 72.0;
+                            let paste_w = 68.0;
                             let gap = 8.0;
-                            let edit_w = (inner_w - paste_w - gap).max(140.0);
+                            let edit_w = (inner_w - port_w - paste_w - gap * 2.0).max(120.0);
                             ui.spacing_mut().item_spacing.x = gap;
 
                             let resp = ui.add_sized(
@@ -287,18 +412,36 @@ fn render_lobby_view(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalette) {
                                     .hint_text("Paste invite link or friend's IP..."),
                             );
                             if resp.changed() {
-                                if app
-                                    .config
-                                    .p2p_call
-                                    .target_address
-                                    .trim()
-                                    .to_ascii_lowercase()
-                                    .starts_with("voicelink://")
-                                {
-                                    let raw = app.config.p2p_call.target_address.clone();
+                                let lower = app.config.p2p_call.target_address.to_ascii_lowercase();
+                                if let Some(idx) = lower.find("voicelink://") {
+                                    let raw = app.config.p2p_call.target_address[idx..].to_string();
                                     apply_parsed_invite(app, &raw);
                                 } else {
                                     app.save_config_quiet();
+                                }
+                            }
+
+                            let port_resp = ui
+                                .add_sized(
+                                    Vec2::new(port_w, 32.0),
+                                    egui::TextEdit::singleline(&mut app.p2p_ui.port_input)
+                                        .hint_text("48001"),
+                                )
+                                .on_hover_text("Target UDP port (auto-filled when pasting an invite link)");
+                            if port_resp.changed() {
+                                let digits: String = app
+                                    .p2p_ui
+                                    .port_input
+                                    .chars()
+                                    .filter(|c| c.is_ascii_digit())
+                                    .take(5)
+                                    .collect();
+                                app.p2p_ui.port_input = digits;
+                                if let Ok(v) = app.p2p_ui.port_input.parse::<u16>() {
+                                    if v >= 1 {
+                                        app.config.p2p_call.port = v;
+                                        app.save_config_quiet();
+                                    }
                                 }
                             }
 
@@ -937,6 +1080,8 @@ fn render_discord_top_header(
                     .color(p.text_muted),
             );
 
+            let pfs_on = app.p2p_call.telemetry.pfs_active.load(Ordering::Relaxed);
+            let lock_label = if pfs_on { "E2EE • PFS" } else { "Private" };
             let lock_resp = Frame::new()
                 .fill(p.emerald_soft)
                 .corner_radius(CornerRadius::same(10))
@@ -946,7 +1091,7 @@ fn render_discord_top_header(
                         ui.spacing_mut().item_spacing.x = 4.0;
                         icon_widget(ui, FluentIcon::Lock, 11.0, p.emerald);
                         ui.label(
-                            RichText::new("Private")
+                            RichText::new(lock_label)
                                 .size(11.0)
                                 .strong()
                                 .color(p.emerald),
@@ -955,8 +1100,39 @@ fn render_discord_top_header(
                 })
                 .response;
             lock_resp.on_hover_text(format!(
-                "End-to-end encrypted (ChaCha20-Poly1305)\nSession Key {fingerprint}"
+                "End-to-end encrypted (ChaCha20-Poly1305{})\n\
+                 Domain-separated Voice & Video subkeys • 1024-pkt anti-replay\n\
+                 Session Key {fingerprint}",
+                if pfs_on {
+                    " + X25519 Ephemeral Forward Secrecy"
+                } else {
+                    " + Argon2id Transcript Subkey"
+                }
             ));
+
+            if app.p2p_call.live.screen.is_sharing() {
+                let eff_fps = app.p2p_call.live.screen.effective_target_fps();
+                let res_lbl = app.config.p2p_call.screen_resolution.label();
+                let mbps = app.p2p_call.live.screen.tx_bitrate_mbps();
+                let live_txt = if mbps > 0.1 {
+                    format!("● LIVE {res_lbl} {eff_fps}fps ({mbps:.1} Mbps)")
+                } else {
+                    format!("● LIVE {res_lbl} {eff_fps}fps")
+                };
+                Frame::new()
+                    .fill(p.rose_soft)
+                    .stroke(Stroke::new(1.0_f32, p.rose.gamma_multiply(0.75)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(live_txt)
+                                .size(10.8)
+                                .strong()
+                                .color(Color32::from_rgb(255, 130, 145)),
+                        );
+                    });
+            }
         }
         P2pCallState::WaitingForPeer { .. } => {
             let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -1032,17 +1208,69 @@ fn render_discord_tiles(
     stage_w: f32,
     stage_h: f32,
 ) {
+    let in_call = matches!(state, P2pCallState::InCall { .. });
+    let peer_screen = if in_call {
+        app.p2p_call.live.screen.latest_peer_frame()
+    } else {
+        None
+    };
+    let self_screen = if in_call && app.config.p2p_call.screen_preview_self {
+        app.p2p_call.live.screen.latest_local_preview()
+    } else {
+        None
+    };
+    let peer_cam = if in_call {
+        app.p2p_call.live.camera.latest_peer_frame()
+    } else {
+        None
+    };
+    let self_cam = if in_call && app.p2p_call.live.camera.is_broadcasting() {
+        app.p2p_call.live.camera.latest_local_frame()
+    } else {
+        None
+    };
+
+    // Cleanly release stale video/camera pins when a stream ends
+    match app.p2p_ui.pinned {
+        PinnedTarget::PeerScreen if peer_screen.is_none() => app.p2p_ui.pinned = PinnedTarget::None,
+        PinnedTarget::SelfScreen if self_screen.is_none() => app.p2p_ui.pinned = PinnedTarget::None,
+        PinnedTarget::PeerCam if peer_cam.is_none() => app.p2p_ui.pinned = PinnedTarget::None,
+        PinnedTarget::SelfCam if self_cam.is_none() => app.p2p_ui.pinned = PinnedTarget::None,
+        _ => {}
+    }
+
+    let any_media_stage = !app.p2p_ui.stage_popout
+        && (peer_screen.is_some()
+            || self_screen.is_some()
+            || peer_cam.is_some()
+            || self_cam.is_some());
+
+    let pinned_voice = matches!(
+        app.p2p_ui.pinned,
+        PinnedTarget::SelfVoice | PinnedTarget::PeerVoice
+    );
+
+    if in_call && any_media_stage && !pinned_voice {
+        render_media_theater_stage(
+            app,
+            ui,
+            p,
+            stage_w,
+            stage_h,
+            peer_screen.as_ref(),
+            self_screen.as_ref(),
+            peer_cam.as_ref(),
+            self_cam.as_ref(),
+        );
+        return;
+    }
+
     let gap = 20.0;
     let max_tile_w = ((stage_w - 48.0 - gap) * 0.5).clamp(220.0, 450.0);
     let tile_h = (max_tile_w * 0.68)
         .min((stage_h - 28.0).max(200.0))
         .max(200.0);
     let tile_w = (tile_h / 0.68).min(max_tile_w).max(220.0);
-
-    let top_pad = ((stage_h - tile_h) * 0.5).max(4.0);
-    let left_pad = ((stage_w - (tile_w * 2.0 + gap)) * 0.5).max(0.0);
-
-    ui.add_space(top_pad);
 
     let self_name = if app.config.p2p_call.display_name.trim().is_empty() {
         "You".to_string()
@@ -1070,7 +1298,6 @@ fn render_discord_tiles(
     };
 
     let peer_status = app.p2p_call.peer_status();
-    let in_call = matches!(state, P2pCallState::InCall { .. });
     let peer_speaking = in_call
         && !self_deafened
         && (app.p2p_call.live.peer_speaking.load(Ordering::Relaxed)
@@ -1080,6 +1307,130 @@ fn render_discord_tiles(
     } else {
         0.0
     };
+    let pname = if peer_status.display_name.is_empty() {
+        "Friend".to_string()
+    } else {
+        peer_status.display_name.clone()
+    };
+    let peer_ptt_hint = if peer_status.ptt_mode {
+        Some(("PTT", peer_speaking))
+    } else {
+        None
+    };
+
+    // Spotlight layout when a voice participant is pinned!
+    if in_call && pinned_voice {
+        let hero_h = (stage_h - 80.0).max(200.0);
+        let hero_w = (stage_w - 32.0).clamp(320.0, 880.0);
+        let left_pad = ((stage_w - hero_w) * 0.5).max(0.0);
+        let self_is_pinned = app.p2p_ui.pinned == PinnedTarget::SelfVoice;
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(left_pad);
+            if self_is_pinned {
+                let (_, pin_clicked) = render_discord_participant_tile(
+                    ui,
+                    p,
+                    hero_w,
+                    hero_h,
+                    &self_name,
+                    Color32::from_rgb(88, 101, 242),
+                    self_speaking,
+                    self_vu,
+                    self_muted,
+                    self_deafened,
+                    self_ptt_hint.as_ref().map(|(s, a)| (s.as_str(), *a)),
+                    None,
+                    true,
+                    true,
+                );
+                if pin_clicked {
+                    app.p2p_ui.toggle_pin(PinnedTarget::SelfVoice);
+                }
+            } else {
+                let mut vol = app.config.p2p_call.peer_volume;
+                let (vol_chg, pin_clicked) = render_discord_participant_tile(
+                    ui,
+                    p,
+                    hero_w,
+                    hero_h,
+                    &pname,
+                    Color32::from_rgb(16, 163, 127),
+                    peer_speaking,
+                    peer_vu,
+                    peer_status.muted,
+                    peer_status.deafened,
+                    peer_ptt_hint,
+                    Some(&mut vol),
+                    true,
+                    true,
+                );
+                if vol_chg {
+                    app.config.p2p_call.peer_volume = vol;
+                    app.p2p_call.live.set_peer_volume(vol);
+                    app.save_config_quiet();
+                }
+                if pin_clicked {
+                    app.p2p_ui.toggle_pin(PinnedTarget::PeerVoice);
+                }
+            }
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(left_pad);
+            let card_w = (hero_w * 0.5 - 6.0).max(160.0);
+            if self_is_pinned {
+                let mut vol = app.config.p2p_call.peer_volume;
+                let (vc, pc) = render_compact_participant_strip_card(
+                    ui,
+                    p,
+                    card_w,
+                    58.0,
+                    &pname,
+                    Color32::from_rgb(16, 163, 127),
+                    peer_speaking,
+                    peer_status.muted,
+                    peer_status.deafened,
+                    peer_screen.is_some() || peer_cam.is_some(),
+                    false,
+                    Some(&mut vol),
+                );
+                if vc {
+                    app.config.p2p_call.peer_volume = vol;
+                    app.p2p_call.live.set_peer_volume(vol);
+                    app.save_config_quiet();
+                }
+                if pc {
+                    app.p2p_ui.toggle_pin(PinnedTarget::PeerVoice);
+                }
+            } else {
+                let (_, pc) = render_compact_participant_strip_card(
+                    ui,
+                    p,
+                    card_w,
+                    58.0,
+                    &self_name,
+                    Color32::from_rgb(88, 101, 242),
+                    self_speaking,
+                    self_muted,
+                    self_deafened,
+                    app.p2p_call.live.screen.is_sharing()
+                        || app.p2p_call.live.camera.is_broadcasting(),
+                    false,
+                    None,
+                );
+                if pc {
+                    app.p2p_ui.toggle_pin(PinnedTarget::SelfVoice);
+                }
+            }
+        });
+        return;
+    }
+
+    let top_pad = ((stage_h - tile_h) * 0.5).max(4.0);
+    let left_pad = ((stage_w - (tile_w * 2.0 + gap)) * 0.5).max(0.0);
+    ui.add_space(top_pad);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -1088,7 +1439,7 @@ fn render_discord_tiles(
         }
 
         // TILE 1: YOU
-        render_discord_participant_tile(
+        let (_, self_pin) = render_discord_participant_tile(
             ui,
             p,
             tile_w,
@@ -1101,24 +1452,19 @@ fn render_discord_tiles(
             self_deafened,
             self_ptt_hint.as_ref().map(|(s, a)| (s.as_str(), *a)),
             None,
+            app.p2p_ui.pinned == PinnedTarget::SelfVoice,
+            in_call,
         );
+        if self_pin {
+            app.p2p_ui.toggle_pin(PinnedTarget::SelfVoice);
+        }
 
         ui.add_space(gap);
 
         // TILE 2: FRIEND (or Waiting Tile)
         if in_call {
-            let pname = if peer_status.display_name.is_empty() {
-                "Friend".to_string()
-            } else {
-                peer_status.display_name.clone()
-            };
-            let peer_ptt_hint = if peer_status.ptt_mode {
-                Some(("PTT", peer_speaking))
-            } else {
-                None
-            };
             let mut vol = app.config.p2p_call.peer_volume;
-            if render_discord_participant_tile(
+            let (vol_chg, peer_pin) = render_discord_participant_tile(
                 ui,
                 p,
                 tile_w,
@@ -1131,10 +1477,16 @@ fn render_discord_tiles(
                 peer_status.deafened,
                 peer_ptt_hint,
                 Some(&mut vol),
-            ) {
+                app.p2p_ui.pinned == PinnedTarget::PeerVoice,
+                true,
+            );
+            if vol_chg {
                 app.config.p2p_call.peer_volume = vol;
                 app.p2p_call.live.set_peer_volume(vol);
                 app.save_config_quiet();
+            }
+            if peer_pin {
+                app.p2p_ui.toggle_pin(PinnedTarget::PeerVoice);
             }
         } else {
             render_waiting_tile(app, ui, p, state, tile_w, tile_h);
@@ -1157,8 +1509,11 @@ fn render_discord_participant_tile(
     deafened: bool,
     ptt_badge: Option<(&str, bool)>,
     peer_vol: Option<&mut f32>,
-) -> bool {
+    is_pinned: bool,
+    show_pin_btn: bool,
+) -> (bool, bool) {
     let mut vol_changed = false;
+    let mut pin_clicked = false;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
 
     if ui.is_rect_visible(rect) {
@@ -1283,6 +1638,59 @@ fn render_discord_participant_tile(
         );
     }
 
+    // Top-left Pin / Unpin button inside participant tile
+    if show_pin_btn {
+        let pin_rect = Rect::from_min_size(
+            pos2(rect.left() + 12.0, rect.top() + 12.0),
+            Vec2::new(26.0, 26.0),
+        );
+        let presp = ui
+            .interact(
+                pin_rect,
+                ui.id().with(name).with("tile_pin"),
+                Sense::click(),
+            )
+            .on_hover_text(if is_pinned {
+                "Unpin person"
+            } else {
+                "Pin person to main stage"
+            });
+        if ui.is_rect_visible(pin_rect) {
+            let bg = if is_pinned {
+                p.accent_soft
+            } else if presp.hovered() {
+                p.hover_bg
+            } else {
+                p.chrome_bg.gamma_multiply(0.85)
+            };
+            let stroke = if is_pinned || presp.hovered() {
+                p.accent
+            } else {
+                p.border
+            };
+            ui.painter().rect(
+                pin_rect,
+                CornerRadius::same(7),
+                bg,
+                Stroke::new(1.0_f32, stroke),
+                StrokeKind::Inside,
+            );
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(pin_rect.center(), Vec2::splat(13.0)),
+                FluentIcon::Pin,
+                if is_pinned || presp.hovered() {
+                    p.accent
+                } else {
+                    p.text_muted
+                },
+            );
+        }
+        if presp.clicked() {
+            pin_clicked = true;
+        }
+    }
+
     // Interactive Peer Volume Slider cleanly positioned in bottom-right of tile
     if let Some(vol) = peer_vol {
         let vol_rect = Rect::from_min_size(
@@ -1314,7 +1722,7 @@ fn render_discord_participant_tile(
         );
     }
 
-    vol_changed
+    (vol_changed, pin_clicked)
 }
 
 fn render_waiting_tile(
@@ -1433,9 +1841,9 @@ fn render_discord_bottom_dock(
     let ptt_held = app.p2p_call.live.ptt_key_held.load(Ordering::Relaxed);
     let recording_ptt = app.p2p_ui.recording_hotkey == Some(HotkeySlot::Ptt);
 
-    // Exact dock math:
-    // pad 20*2 (40) + cells: 64 + 12 + 64 + 12 + 136 + 12 + 46 + 12 + 1 + 12 + 64 = 475px
-    let dock_w = 475.0_f32.min(avail_w);
+    // Exact dock math with Screen Share + Camera buttons:
+    // pad 20*2 (40) + cells: 64 + 12 + 64 + 12 + 136 + 12 + 64 + 12 + 64 + 12 + 46 + 12 + 1 + 12 + 64 = 627px
+    let dock_w = 627.0_f32.min(avail_w);
     let dock_h = 78.0;
     let left_pad = ((avail_w - dock_w) * 0.5).max(0.0);
 
@@ -1554,7 +1962,85 @@ fn render_discord_bottom_dock(
                     }
                 }
 
-                // 4. SETTINGS GEAR CIRCLE (46px)
+                // 4. ENCRYPTED SCREEN SHARE + STREAM STUDIO CHEVRON (64px)
+                let sharing = app.p2p_call.live.screen.is_sharing();
+                let share_pop_open = app.p2p_ui.active_popover == Some(DockPopover::ScreenShare);
+                let (s_click, s_chev) = dock_circle_with_chevron(
+                    ui,
+                    p,
+                    if sharing {
+                        FluentIcon::ScreenShareOff
+                    } else {
+                        FluentIcon::ScreenShare
+                    },
+                    if sharing { "Stop" } else { "Screen" },
+                    sharing,
+                    share_pop_open,
+                    if sharing {
+                        "Stop Encrypted Screen Share"
+                    } else {
+                        "Share Screen or Custom Window (1440p 60/120 FPS E2EE)"
+                    },
+                    "Choose Screen / Custom Window, 1440p Resolution & 60/120 FPS",
+                );
+                if s_click {
+                    if sharing {
+                        app.p2p_call.live.screen.stop();
+                    } else {
+                        let excl = app.native_hwnd();
+                        app.p2p_ui.refresh_capture_sources(excl);
+                        toggle_popover(&mut app.p2p_ui.active_popover, DockPopover::ScreenShare);
+                    }
+                }
+                if s_chev {
+                    if !share_pop_open {
+                        let excl = app.native_hwnd();
+                        app.p2p_ui.refresh_capture_sources(excl);
+                    }
+                    toggle_popover(&mut app.p2p_ui.active_popover, DockPopover::ScreenShare);
+                }
+
+                // 5. ENCRYPTED CRISP CAMERA + BLUR / BACKGROUND STUDIO CHEVRON (64px)
+                let cam_live = app.p2p_call.live.camera.is_broadcasting();
+                let cam_pop_open = app.p2p_ui.active_popover == Some(DockPopover::Camera);
+                let (c_click, c_chev) = dock_circle_with_chevron(
+                    ui,
+                    p,
+                    if cam_live {
+                        FluentIcon::Camera
+                    } else {
+                        FluentIcon::CameraOff
+                    },
+                    if cam_live { "Cam On" } else { "Camera" },
+                    cam_live,
+                    cam_pop_open,
+                    if cam_live {
+                        "Stop Encrypted HD Camera"
+                    } else {
+                        "Start Crisp HD Camera (Background Blur & Custom Backgrounds)"
+                    },
+                    "Camera Settings (1080p Sharpness, Blur, Custom Background)",
+                );
+                if c_click {
+                    if cam_live {
+                        app.p2p_call.live.camera.stop_broadcast();
+                    } else {
+                        app.p2p_ui.refresh_cameras();
+                        let s = build_current_cam_settings(app);
+                        app.p2p_call.live.camera.start_preview(s);
+                        toggle_popover(&mut app.p2p_ui.active_popover, DockPopover::Camera);
+                    }
+                }
+                if c_chev {
+                    if !cam_pop_open {
+                        app.p2p_ui.refresh_cameras();
+                        let s = build_current_cam_settings(app);
+                        app.p2p_call.live.camera.start_preview(s);
+                    }
+                    toggle_popover(&mut app.p2p_ui.active_popover, DockPopover::Camera);
+                }
+
+                // 6. SETTINGS GEAR CIRCLE (46px)
                 let gear_open = app.p2p_ui.active_popover == Some(DockPopover::VoiceSettings);
                 if dock_icon_control(
                     ui,
@@ -1613,6 +2099,7 @@ fn render_discord_bottom_dock(
             p,
             pop,
             pos2(dock_rect.center().x, dock_rect.top()),
+            dock_rect,
             avail_w,
         );
     }
@@ -1994,15 +2481,18 @@ fn render_dock_popover(
     p: &StudioPalette,
     popover: DockPopover,
     anchor_top_center: Pos2,
+    dock_rect: Rect,
     avail_w: f32,
 ) {
     let pop_w = match popover {
+        DockPopover::ScreenShare => 456.0,
+        DockPopover::Camera => 456.0,
         DockPopover::VoiceSettings => 400.0,
         DockPopover::InputMenu | DockPopover::OutputMenu => 360.0,
     };
     let left_x = (anchor_top_center.x - pop_w * 0.5).clamp(16.0, (avail_w - pop_w).max(16.0));
 
-    egui::Area::new(Id::new("p2p_dock_popover"))
+    let area_resp = egui::Area::new(Id::new("p2p_dock_popover"))
         .order(Order::Foreground)
         .fixed_pos(pos2(left_x, (anchor_top_center.y - 12.0).max(76.0)))
         .pivot(Align2::LEFT_BOTTOM)
@@ -2019,12 +2509,32 @@ fn render_dock_popover(
                     match popover {
                         DockPopover::InputMenu => render_input_popover(app, ui, p, inner_w),
                         DockPopover::OutputMenu => render_output_popover(app, ui, p, inner_w),
+                        DockPopover::ScreenShare => {
+                            render_screen_share_popover(app, ui, p, inner_w)
+                        }
+                        DockPopover::Camera => render_camera_popover(app, ui, p, inner_w),
                         DockPopover::VoiceSettings => {
                             render_voice_settings_popover(app, ui, p, inner_w)
                         }
                     }
                 });
         });
+
+    // Close popover when clicking any blank space outside the popover, dock bar, or active dropdown
+    let clicked_outside = !ctx.memory(|m| m.any_popup_open())
+        && ctx.input(|i| {
+            if !i.pointer.primary_clicked() && !i.pointer.secondary_clicked() {
+                return false;
+            }
+            if let Some(pos) = i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()) {
+                !area_resp.response.rect.contains(pos) && !dock_rect.contains(pos)
+            } else {
+                false
+            }
+        });
+    if clicked_outside {
+        app.p2p_ui.active_popover = None;
+    }
 }
 
 /// Styled Discord-like clickable audio device row with Emerald checkmark when selected.
@@ -2449,6 +2959,1924 @@ fn render_voice_settings_popover(
     if changed {
         app.p2p_call.live.sync_from_config(&app.config.p2p_call);
         app.save_config_quiet();
+    }
+}
+
+// ============================================================================
+// 5. ENCRYPTED SCREEN SHARE STUDIO POPOVER & INTEGRATED THEATER VIDEO STAGE
+// ============================================================================
+
+fn build_current_stream_settings(app: &VoiceLinkApp) -> ScreenStreamSettings {
+    ScreenStreamSettings {
+        target: app.p2p_ui.selected_target.clone(),
+        resolution: app.config.p2p_call.screen_resolution,
+        fps: app.config.p2p_call.screen_fps,
+        show_cursor: app.config.p2p_call.screen_show_cursor,
+        preview_self: app.config.p2p_call.screen_preview_self,
+    }
+}
+
+fn sync_live_stream_settings_if_sharing(app: &mut VoiceLinkApp) {
+    let settings = build_current_stream_settings(app);
+    app.p2p_call.live.screen.update_settings(settings);
+    app.save_config_quiet();
+}
+
+fn render_screen_share_popover(
+    app: &mut VoiceLinkApp,
+    ui: &mut Ui,
+    p: &StudioPalette,
+    inner_w: f32,
+) {
+    let in_call = matches!(app.p2p_call.state(), P2pCallState::InCall { .. });
+    let sharing = app.p2p_call.live.screen.is_sharing();
+    let pfs_on = app.p2p_call.telemetry.pfs_active.load(Ordering::Relaxed);
+
+    // Header row
+    ui.allocate_ui_with_layout(
+        Vec2::new(inner_w, 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            icon_widget(ui, FluentIcon::ScreenShare, 14.0, p.accent);
+            section_label(ui, p, "Encrypted Screen Share");
+            Frame::new()
+                .fill(p.emerald_soft)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        icon_widget(ui, FluentIcon::Lock, 10.0, p.emerald);
+                        ui.label(
+                            RichText::new(if pfs_on { "E2EE • PFS" } else { "E2EE" })
+                                .size(9.8)
+                                .strong()
+                                .color(p.emerald),
+                        );
+                    });
+                });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("×").size(15.0).color(p.text_muted))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    app.p2p_ui.active_popover = None;
+                }
+                if icon_button(ui, p, FluentIcon::Refresh, "Refresh", false)
+                    .on_hover_text("Refresh connected displays and open windows")
+                    .clicked()
+                {
+                    let excl = app.native_hwnd();
+                    app.p2p_ui.refresh_capture_sources(excl);
+                }
+            });
+        },
+    );
+
+    // Tab Switcher: Entire Display vs Custom Application Window
+    Frame::new()
+        .fill(p.chrome_bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            let tab_w = ((inner_w - 10.0) * 0.5).max(120.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (tab, icon, label) in [
+                    (
+                        ScreenSourceTab::Displays,
+                        FluentIcon::ScreenShare,
+                        "Entire Screen",
+                    ),
+                    (
+                        ScreenSourceTab::CustomWindow,
+                        FluentIcon::WindowApp,
+                        "Custom Window",
+                    ),
+                ] {
+                    let active = app.p2p_ui.screen_source_tab == tab;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(tab_w, 29.0), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let fill = if active {
+                            p.accent
+                        } else if resp.hovered() {
+                            p.hover_bg
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let fg = if active { Color32::WHITE } else { p.text_muted };
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+                        let g = ui.painter().layout_no_wrap(
+                            label.to_string(),
+                            FontId::proportional(12.0),
+                            fg,
+                        );
+                        let tot = 13.5 + 6.0 + g.size().x;
+                        let sx = rect.center().x - tot * 0.5;
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                pos2(sx + 6.75, rect.center().y),
+                                Vec2::splat(13.5),
+                            ),
+                            icon,
+                            fg,
+                        );
+                        ui.painter().galley(
+                            pos2(sx + 19.5, rect.center().y - g.size().y * 0.5),
+                            g,
+                            fg,
+                        );
+                    }
+                    if resp.clicked() && !active {
+                        app.p2p_ui.screen_source_tab = tab;
+                        if tab == ScreenSourceTab::CustomWindow
+                            && app.p2p_ui.cached_windows.is_empty()
+                        {
+                            let excl = app.native_hwnd();
+                            app.p2p_ui.refresh_capture_sources(excl);
+                        }
+                    }
+                }
+            });
+        });
+
+    // Source Picker List
+    let row_w = (inner_w - 8.0).max(220.0);
+    match app.p2p_ui.screen_source_tab {
+        ScreenSourceTab::Displays => {
+            if app.p2p_ui.cached_monitors.is_empty() {
+                app.p2p_ui.cached_monitors = list_monitors();
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("p2p_screen_monitors")
+                .max_height(126.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let monitors = app.p2p_ui.cached_monitors.clone();
+                    for mon in &monitors {
+                        let is_sel = matches!(
+                            app.p2p_ui.selected_target,
+                            CaptureTarget::Monitor { index } if index == mon.index
+                        );
+                        let hz_badge = if mon.refresh_hz >= 100 {
+                            Some("120Hz+ Ready")
+                        } else {
+                            None
+                        };
+                        if discord_device_row(ui, p, row_w, &mon.label, hz_badge, is_sel) {
+                            app.p2p_ui.selected_target =
+                                CaptureTarget::Monitor { index: mon.index };
+                            sync_live_stream_settings_if_sharing(app);
+                        }
+                    }
+                });
+        }
+        ScreenSourceTab::CustomWindow => {
+            ui.add_sized(
+                Vec2::new(inner_w, 28.0),
+                egui::TextEdit::singleline(&mut app.p2p_ui.window_filter)
+                    .hint_text("Search open application windows..."),
+            );
+            let needle = app.p2p_ui.window_filter.trim().to_ascii_lowercase();
+            let windows: Vec<WindowInfo> = app
+                .p2p_ui
+                .cached_windows
+                .iter()
+                .filter(|w| needle.is_empty() || w.title.to_ascii_lowercase().contains(&needle))
+                .cloned()
+                .collect();
+
+            if windows.is_empty() {
+                Frame::new()
+                    .fill(p.chrome_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w - 24.0);
+                        ui.label(
+                            RichText::new(if app.p2p_ui.cached_windows.is_empty() {
+                                "No capturable application windows detected — click Refresh above."
+                            } else {
+                                "No open windows match your search filter."
+                            })
+                            .size(11.3)
+                            .color(p.text_muted),
+                        );
+                    });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("p2p_screen_windows")
+                    .max_height(148.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for win in &windows {
+                            let is_sel = matches!(
+                                app.p2p_ui.selected_target,
+                                CaptureTarget::Window { hwnd, .. } if hwnd == win.hwnd
+                            );
+                            let dim_tag = if win.minimized {
+                                "Minimized".to_string()
+                            } else {
+                                format!("{}×{}", win.width, win.height)
+                            };
+                            if discord_device_row(ui, p, row_w, &win.title, Some(&dim_tag), is_sel)
+                            {
+                                if win.minimized {
+                                    app.p2p_call.set_banner(
+                                        BannerLevel::Warning,
+                                        format!(
+                                            "'{}' is minimized — restore it first so Windows can capture it instead of a black frame.",
+                                            truncate_end(&win.title, 40)
+                                        ),
+                                    );
+                                } else {
+                                    app.p2p_ui.selected_target = CaptureTarget::Window {
+                                        hwnd: win.hwnd,
+                                        title: win.title.clone(),
+                                    };
+                                    sync_live_stream_settings_if_sharing(app);
+                                }
+                            }
+                        }
+                    });
+            }
+        }
+    }
+
+    card_divider(ui, p);
+
+    // Resolution Selector (720p | 1080p | 1440p QHD | Native)
+    ui.allocate_ui_with_layout(
+        Vec2::new(inner_w, 28.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new("Resolution").size(12.0).color(p.text_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut res = app.config.p2p_call.screen_resolution;
+                if segmented_control(
+                    ui,
+                    p,
+                    &[
+                        (ScreenResPreset::Res720p, "720p"),
+                        (ScreenResPreset::Res1080p, "1080p"),
+                        (ScreenResPreset::Res1440p, "1440p QHD"),
+                        (ScreenResPreset::ResNative, "Native"),
+                    ],
+                    &mut res,
+                    true,
+                ) {
+                    app.config.p2p_call.screen_resolution = res;
+                    sync_live_stream_settings_if_sharing(app);
+                }
+            });
+        },
+    );
+
+    // Ensure eligibility check reflects currently selected monitor/window refresh rate
+    let target_hz = crate::screen::detect_target_refresh_hz(&app.p2p_ui.selected_target);
+    if !sharing {
+        app.p2p_call
+            .live
+            .screen
+            .update_settings(build_current_stream_settings(app));
+    }
+    let _ = target_hz;
+    let elig = app.p2p_call.live.screen.evaluate_120fps_eligibility();
+    let checklist_tip = elig.tooltip_checklist();
+
+    // Frame Rate Selector (30 FPS | 60 FPS | 120 FPS gated by network & hardware eligibility)
+    ui.allocate_ui_with_layout(
+        Vec2::new(inner_w, 30.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new("Frame Rate").size(12.0).color(p.text_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                Frame::new()
+                    .fill(p.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for (preset, lbl) in [
+                                (ScreenFpsPreset::Fps30, "30 FPS"),
+                                (ScreenFpsPreset::Fps60, "60 FPS"),
+                                (
+                                    ScreenFpsPreset::Fps120,
+                                    if elig.eligible {
+                                        "120 FPS ⚡"
+                                    } else {
+                                        "120 FPS 🔒"
+                                    },
+                                ),
+                            ] {
+                                let is_120 = preset == ScreenFpsPreset::Fps120;
+                                let selected = app.config.p2p_call.screen_fps == preset;
+                                let allowed = !is_120 || elig.eligible;
+                                let fill = if selected {
+                                    if is_120 && !elig.eligible {
+                                        p.amber
+                                    } else {
+                                        p.accent
+                                    }
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let fg = if selected {
+                                    Color32::WHITE
+                                } else if allowed {
+                                    p.text_muted
+                                } else {
+                                    p.text_muted.gamma_multiply(0.50)
+                                };
+                                let resp = ui.add(
+                                    egui::Button::new(RichText::new(lbl).size(11.8).color(fg))
+                                        .fill(fill)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(Vec2::new(72.0, 24.0)),
+                                );
+                                let resp = if is_120 {
+                                    resp.on_hover_text(&checklist_tip)
+                                } else {
+                                    resp
+                                };
+                                if resp.clicked() && allowed && !selected {
+                                    app.config.p2p_call.screen_fps = preset;
+                                    sync_live_stream_settings_if_sharing(app);
+                                }
+                            }
+                        });
+                    });
+            });
+        },
+    );
+
+    // Live 120 FPS Eligibility Banner / Pill
+    let auto_capped = sharing
+        && app.config.p2p_call.screen_fps == ScreenFpsPreset::Fps120
+        && app.p2p_call.live.screen.is_auto_capped_from_120();
+    let (elig_bg, elig_col, elig_txt) = if elig.eligible {
+        (
+            p.emerald_soft,
+            p.emerald,
+            format!("⚡ {}", elig.summary_reason()),
+        )
+    } else if auto_capped {
+        (
+            p.amber_soft,
+            p.amber,
+            format!("Auto-stepped to 60 FPS — {}", elig.summary_reason()),
+        )
+    } else {
+        (
+            p.chrome_bg,
+            p.text_muted,
+            format!("120 FPS Locked — {}", elig.summary_reason()),
+        )
+    };
+    Frame::new()
+        .fill(elig_bg)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if elig.eligible || auto_capped {
+                elig_col.gamma_multiply(0.45)
+            } else {
+                p.border
+            },
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(inner_w - 20.0);
+            ui.label(RichText::new(elig_txt).size(11.0).color(elig_col));
+        })
+        .response
+        .on_hover_text(&checklist_tip);
+
+    // Cursor & Self-Preview Toggles
+    ui.allocate_ui_with_layout(
+        Vec2::new(inner_w, 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(
+                RichText::new("Show Mouse Cursor")
+                    .size(12.0)
+                    .color(p.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if toggle_switch(ui, p, &mut app.config.p2p_call.screen_show_cursor).changed() {
+                    sync_live_stream_settings_if_sharing(app);
+                }
+            });
+        },
+    );
+    ui.allocate_ui_with_layout(
+        Vec2::new(inner_w, 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(
+                RichText::new("Preview Stream on Stage")
+                    .size(12.0)
+                    .color(p.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if toggle_switch(ui, p, &mut app.config.p2p_call.screen_preview_self).changed() {
+                    sync_live_stream_settings_if_sharing(app);
+                }
+            });
+        },
+    );
+
+    // Primary Start / Stop CTA
+    ui.add_space(2.0);
+    if sharing {
+        let tx_fps = app.p2p_call.live.screen.measured_tx_fps();
+        let tx_mbps = app.p2p_call.live.screen.tx_bitrate_mbps();
+        let target_lbl = app
+            .p2p_ui
+            .selected_target
+            .summary_label(&app.p2p_ui.cached_monitors);
+        ui.label(
+            RichText::new(format!(
+                "Streaming {} • {:.0} FPS • {:.1} Mbps",
+                truncate_end(&target_lbl, 28),
+                if tx_fps > 0.5 {
+                    tx_fps
+                } else {
+                    app.p2p_call.live.screen.effective_target_fps() as f32
+                },
+                tx_mbps
+            ))
+            .monospace()
+            .size(10.8)
+            .color(p.emerald),
+        );
+
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("Stop Screen Share")
+                        .size(12.8)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(p.rose)
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(inner_w, 34.0)),
+            )
+            .clicked()
+        {
+            app.p2p_call.live.screen.stop();
+            app.p2p_ui.active_popover = None;
+        }
+    } else {
+        if !in_call {
+            ui.label(
+                RichText::new(
+                    "Screen sharing unlocks as soon as your friend connects to the call.",
+                )
+                .size(11.0)
+                .color(p.amber),
+            );
+        }
+        ui.add_enabled_ui(in_call, |ui| {
+            let eff_fps =
+                if app.config.p2p_call.screen_fps == ScreenFpsPreset::Fps120 && !elig.eligible {
+                    app.config.p2p_call.screen_fps = ScreenFpsPreset::Fps60;
+                    60
+                } else {
+                    app.config.p2p_call.screen_fps.target_fps()
+                };
+            let btn_lbl = format!(
+                "Start Encrypted Stream ({} • {} FPS)",
+                app.config.p2p_call.screen_resolution.label(),
+                eff_fps
+            );
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(btn_lbl)
+                            .size(12.8)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(inner_w, 36.0)),
+                )
+                .clicked()
+            {
+                app.save_config_quiet();
+                let settings = build_current_stream_settings(app);
+                app.p2p_call.live.screen.start(settings);
+                app.p2p_ui.active_popover = None;
+            }
+        });
+    }
+}
+
+fn ensure_stream_texture<'a>(
+    ctx: &egui::Context,
+    slot: &'a mut Option<(u32, TextureHandle)>,
+    tex_name: &str,
+    frame: &DecodedStreamFrame,
+) -> &'a TextureHandle {
+    let needs_upload = slot.as_ref().is_none_or(|(id, _)| *id != frame.frame_id);
+    if needs_upload {
+        let tex = ctx.load_texture(tex_name, (*frame.image).clone(), TextureOptions::LINEAR);
+        *slot = Some((frame.frame_id, tex));
+    }
+    &slot.as_ref().unwrap().1
+}
+
+/// Integrated Discord-style Theater Stage supporting Screen Share, Crisp HD Camera,
+/// Pin People, PiP thumbnail switching, and 100% local Zoom + Internal Resolution Enhancement.
+#[allow(clippy::too_many_arguments)]
+fn render_media_theater_stage(
+    app: &mut VoiceLinkApp,
+    ui: &mut Ui,
+    p: &StudioPalette,
+    stage_w: f32,
+    stage_h: f32,
+    peer_screen: Option<&DecodedStreamFrame>,
+    self_screen: Option<&DecodedStreamFrame>,
+    peer_cam: Option<&DecodedCamFrame>,
+    self_cam: Option<&DecodedCamFrame>,
+) {
+    // Select primary hero media: honor explicit Pin first, else PeerScreen > PeerCam > SelfCam > SelfScreen
+    let active_kind = match app.p2p_ui.pinned {
+        PinnedTarget::PeerScreen if peer_screen.is_some() => PinnedTarget::PeerScreen,
+        PinnedTarget::SelfScreen if self_screen.is_some() => PinnedTarget::SelfScreen,
+        PinnedTarget::PeerCam if peer_cam.is_some() => PinnedTarget::PeerCam,
+        PinnedTarget::SelfCam if self_cam.is_some() => PinnedTarget::SelfCam,
+        _ => {
+            if app.p2p_ui.prefer_self_preview && self_screen.is_some() {
+                PinnedTarget::SelfScreen
+            } else if peer_screen.is_some() {
+                PinnedTarget::PeerScreen
+            } else if peer_cam.is_some() {
+                PinnedTarget::PeerCam
+            } else if self_cam.is_some() {
+                PinnedTarget::SelfCam
+            } else {
+                PinnedTarget::SelfScreen
+            }
+        }
+    };
+
+    let is_screen_hero = matches!(
+        active_kind,
+        PinnedTarget::PeerScreen | PinnedTarget::SelfScreen
+    );
+    let is_self_hero = matches!(
+        active_kind,
+        PinnedTarget::SelfScreen | PinnedTarget::SelfCam
+    );
+
+    let (hero_w_px, hero_h_px, hero_fps_hint, hero_badge, hero_auto_120) = match active_kind {
+        PinnedTarget::PeerScreen => {
+            let f = peer_screen.unwrap();
+            (
+                f.width,
+                f.height,
+                f.fps_hint,
+                if f.is_custom_window {
+                    "Window"
+                } else {
+                    "Screen"
+                },
+                f.auto_120_active,
+            )
+        }
+        PinnedTarget::SelfScreen => {
+            let f = self_screen.unwrap();
+            (
+                f.width,
+                f.height,
+                f.fps_hint,
+                if f.is_custom_window {
+                    "Your Window"
+                } else {
+                    "Your Screen"
+                },
+                f.auto_120_active,
+            )
+        }
+        PinnedTarget::PeerCam => {
+            let f = peer_cam.unwrap();
+            (
+                f.width,
+                f.height,
+                f.fps_hint,
+                if f.bg_effect_active {
+                    "HD Camera • FX"
+                } else {
+                    "HD Camera"
+                },
+                false,
+            )
+        }
+        _ => {
+            let f = self_cam.unwrap();
+            (
+                f.width,
+                f.height,
+                f.fps_hint,
+                if f.bg_effect_active {
+                    "Your Cam • FX"
+                } else {
+                    "Your Cam"
+                },
+                false,
+            )
+        }
+    };
+
+    let peer_status = app.p2p_call.peer_status();
+    let peer_name = if peer_status.display_name.is_empty() {
+        "Friend".to_string()
+    } else {
+        peer_status.display_name.clone()
+    };
+    let self_name = if app.config.p2p_call.display_name.trim().is_empty() {
+        "You".to_string()
+    } else {
+        app.config.p2p_call.display_name.trim().to_string()
+    };
+
+    let focus = app.p2p_ui.stage_focus_mode;
+    let strip_h = if focus { 0.0 } else { 62.0 };
+    let gap_y = if focus { 0.0 } else { 10.0 };
+    let video_h = (stage_h - strip_h - gap_y - 6.0).max(170.0);
+    let video_w = (stage_w - 8.0).max(320.0);
+
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        let (canvas_rect, _) = ui.allocate_exact_size(Vec2::new(video_w, video_h), Sense::hover());
+
+        let hud_h = 38.0;
+        let view_area = Rect::from_min_max(
+            pos2(canvas_rect.left() + 4.0, canvas_rect.top() + hud_h),
+            pos2(canvas_rect.right() - 4.0, canvas_rect.bottom() - 4.0),
+        );
+        let fw = hero_w_px.max(1) as f32;
+        let fh = hero_h_px.max(1) as f32;
+        let fit_scale = (view_area.width() / fw).min(view_area.height() / fh);
+        let draw_size = Vec2::new((fw * fit_scale).max(1.0), (fh * fit_scale).max(1.0));
+        let img_rect = Rect::from_center_size(view_area.center(), draw_size);
+
+        // Handle interactive Zoom (scroll wheel) & Pan (drag) directly over video canvas!
+        let zoom_resp = ui.interact(
+            img_rect,
+            ui.id().with("theater_video_zoom_pan"),
+            Sense::click_and_drag(),
+        );
+        if is_screen_hero {
+            if zoom_resp.double_clicked() {
+                app.p2p_ui.reset_zoom();
+            }
+            if zoom_resp.hovered() {
+                let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll_y.abs() > 0.5 {
+                    let old_z = app.p2p_ui.screen_zoom;
+                    let factor = (1.0 + scroll_y * 0.003).clamp(0.75, 1.35);
+                    let new_z = (old_z * factor).clamp(1.0, 4.0);
+                    app.p2p_ui.screen_zoom = new_z;
+                    if new_z <= 1.01 {
+                        app.p2p_ui.reset_zoom();
+                    } else if let Some(ptr) = ui.input(|i| i.pointer.hover_pos()) {
+                        let rel_x = ((ptr.x - img_rect.center().x) / img_rect.width()).clamp(-0.5, 0.5);
+                        let rel_y = ((ptr.y - img_rect.center().y) / img_rect.height()).clamp(-0.5, 0.5);
+                        let pull = (new_z - old_z) / (old_z * new_z);
+                        app.p2p_ui.screen_pan_x = (app.p2p_ui.screen_pan_x + rel_x * pull).clamp(-0.5, 0.5);
+                        app.p2p_ui.screen_pan_y = (app.p2p_ui.screen_pan_y + rel_y * pull).clamp(-0.5, 0.5);
+                    }
+                }
+            }
+            if zoom_resp.dragged() && app.p2p_ui.screen_zoom > 1.01 {
+                let delta = zoom_resp.drag_delta();
+                let z = app.p2p_ui.screen_zoom;
+                let max_pan = (0.5 - 0.5 / z).max(0.0);
+                app.p2p_ui.screen_pan_x =
+                    (app.p2p_ui.screen_pan_x - delta.x / (img_rect.width() * z)).clamp(-max_pan, max_pan);
+                app.p2p_ui.screen_pan_y =
+                    (app.p2p_ui.screen_pan_y - delta.y / (img_rect.height() * z)).clamp(-max_pan, max_pan);
+            }
+        }
+
+        // Upload texture (or locally enhanced Catmull-Rom + adaptive sharpened ROI when zoomed!)
+        let zoomed_active = is_screen_hero && app.p2p_ui.screen_zoom > 1.02;
+        let tex_id = {
+            let ctx = ui.ctx().clone();
+            match active_kind {
+                PinnedTarget::PeerScreen => {
+                    let frame = peer_screen.unwrap();
+                    if zoomed_active {
+                        app.p2p_ui
+                            .zoom_roi_cache
+                            .get_or_update(
+                                &ctx,
+                                "p2p-zoom-enhanced-peer",
+                                frame,
+                                app.p2p_ui.screen_zoom,
+                                app.p2p_ui.screen_pan_x,
+                                app.p2p_ui.screen_pan_y,
+                                draw_size.x.round() as usize,
+                                draw_size.y.round() as usize,
+                                app.config.p2p_call.screen_zoom_enhance,
+                            )
+                            .id()
+                    } else {
+                        ensure_stream_texture(
+                            &ctx,
+                            &mut app.p2p_ui.peer_stream_tex,
+                            "p2p-peer-screen-stream",
+                            frame,
+                        )
+                        .id()
+                    }
+                }
+                PinnedTarget::SelfScreen => {
+                    let frame = self_screen.unwrap();
+                    if zoomed_active {
+                        app.p2p_ui
+                            .zoom_roi_cache
+                            .get_or_update(
+                                &ctx,
+                                "p2p-zoom-enhanced-self",
+                                frame,
+                                app.p2p_ui.screen_zoom,
+                                app.p2p_ui.screen_pan_x,
+                                app.p2p_ui.screen_pan_y,
+                                draw_size.x.round() as usize,
+                                draw_size.y.round() as usize,
+                                app.config.p2p_call.screen_zoom_enhance,
+                            )
+                            .id()
+                    } else {
+                        ensure_stream_texture(
+                            &ctx,
+                            &mut app.p2p_ui.self_preview_tex,
+                            "p2p-self-screen-preview",
+                            frame,
+                        )
+                        .id()
+                    }
+                }
+                PinnedTarget::PeerCam => ensure_cam_texture(
+                    &ctx,
+                    &mut app.p2p_ui.peer_cam_tex,
+                    "p2p-peer-cam-stream",
+                    peer_cam.unwrap(),
+                )
+                .id(),
+                _ => ensure_cam_texture(
+                    &ctx,
+                    &mut app.p2p_ui.self_cam_tex,
+                    "p2p-self-cam-preview",
+                    self_cam.unwrap(),
+                )
+                .id(),
+            }
+        };
+
+        if ui.is_rect_visible(canvas_rect) {
+            let painter = ui.painter();
+            painter.rect(
+                canvas_rect,
+                CornerRadius::same(14),
+                Color32::BLACK,
+                Stroke::new(1.0_f32, p.border),
+                StrokeKind::Inside,
+            );
+
+            painter.image(
+                tex_id,
+                img_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+
+            // Subtle zoom cursor badge in bottom-left when zoomed
+            if zoomed_active {
+                let z = app.p2p_ui.screen_zoom;
+                let tag = if app.config.p2p_call.screen_zoom_enhance {
+                    format!("🔍 {z:.1}× HD Enhanced (Local) • Drag to pan • Double-click reset")
+                } else {
+                    format!("🔍 {z:.1}× • Drag to pan • Double-click reset")
+                };
+                let pill_r = Rect::from_min_size(
+                    pos2(canvas_rect.left() + 12.0, canvas_rect.bottom() - 32.0),
+                    Vec2::new(340.0, 22.0),
+                );
+                painter.rect_filled(
+                    pill_r,
+                    CornerRadius::same(6),
+                    p.chrome_bg.gamma_multiply(0.84),
+                );
+                painter.text(
+                    pos2(pill_r.left() + 8.0, pill_r.center().y),
+                    Align2::LEFT_CENTER,
+                    tag,
+                    FontId::proportional(10.5),
+                    if app.config.p2p_call.screen_zoom_enhance {
+                        p.emerald
+                    } else {
+                        p.text_primary
+                    },
+                );
+            }
+
+            // Top HUD bar background
+            let hud_bg_rect = Rect::from_min_size(
+                pos2(canvas_rect.left() + 1.0, canvas_rect.top() + 1.0),
+                Vec2::new(canvas_rect.width() - 2.0, hud_h - 1.0),
+            );
+            painter.rect_filled(
+                hud_bg_rect,
+                CornerRadius {
+                    nw: 13,
+                    ne: 13,
+                    sw: 0,
+                    se: 0,
+                },
+                p.card_bg.gamma_multiply(0.94),
+            );
+        }
+
+        // Interactive Top HUD controls inside the theater frame
+        let hud_inner = Rect::from_min_size(
+            pos2(canvas_rect.left() + 12.0, canvas_rect.top() + 5.0),
+            Vec2::new(canvas_rect.width() - 24.0, 28.0),
+        );
+        ui.allocate_new_ui(
+            UiBuilder::new()
+                .max_rect(hud_inner)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+
+                // LIVE red pill
+                Frame::new()
+                    .fill(p.rose)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("● LIVE")
+                                .size(10.2)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                    });
+
+                let title = if is_self_hero {
+                    hero_badge.to_string()
+                } else {
+                    format!("{}'s {hero_badge}", truncate_end(&peer_name, 14))
+                };
+                ui.label(
+                    RichText::new(title)
+                        .size(12.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+
+                // Live Resolution + FPS + Mbps badge
+                let (live_fps, live_mbps) = match active_kind {
+                    PinnedTarget::PeerScreen => (
+                        app.p2p_call.live.screen.measured_rx_fps(),
+                        app.p2p_call.live.screen.rx_bitrate_mbps(),
+                    ),
+                    PinnedTarget::SelfScreen => (
+                        app.p2p_call.live.screen.measured_tx_fps(),
+                        app.p2p_call.live.screen.tx_bitrate_mbps(),
+                    ),
+                    PinnedTarget::PeerCam => (
+                        app.p2p_call.live.camera.measured_rx_fps(),
+                        app.p2p_call.live.camera.rx_bitrate_mbps(),
+                    ),
+                    _ => (
+                        app.p2p_call.live.camera.measured_tx_fps(),
+                        app.p2p_call.live.camera.tx_bitrate_mbps(),
+                    ),
+                };
+                let fps_disp = if live_fps > 0.5 {
+                    live_fps
+                } else {
+                    hero_fps_hint as f32
+                };
+                let res_tag = if hero_h_px >= 1400 || hero_w_px >= 2500 {
+                    "1440p".to_string()
+                } else if hero_h_px >= 1050 || hero_w_px >= 1900 {
+                    "1080p".to_string()
+                } else if hero_h_px >= 700 {
+                    "720p".to_string()
+                } else {
+                    format!("{hero_w_px}×{hero_h_px}")
+                };
+                let bolt = if hero_auto_120 || fps_disp >= 95.0 {
+                    " ⚡"
+                } else {
+                    ""
+                };
+                let tech_str = if live_mbps > 0.05 {
+                    format!("{res_tag} • {fps_disp:.0}fps{bolt} • {live_mbps:.1}M")
+                } else {
+                    format!("{res_tag} • {fps_disp:.0}fps{bolt}")
+                };
+                Frame::new()
+                    .fill(p.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(tech_str).monospace().size(10.2).color(
+                            if hero_auto_120 {
+                                p.emerald
+                            } else {
+                                p.text_muted
+                            },
+                        ));
+                    });
+
+                // Right-aligned HUD actions: Pin, Zoom + HD Enhance, Pop Out, Focus
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+
+                    let focus_icon = if app.p2p_ui.stage_focus_mode {
+                        FluentIcon::Minimize
+                    } else {
+                        FluentIcon::Maximize
+                    };
+                    let focus_lbl = if app.p2p_ui.stage_focus_mode {
+                        "Tiles"
+                    } else {
+                        "Focus"
+                    };
+                    if icon_button(ui, p, focus_icon, focus_lbl, app.p2p_ui.stage_focus_mode)
+                        .on_hover_text("Toggle Cinema Focus mode")
+                        .clicked()
+                    {
+                        app.p2p_ui.stage_focus_mode = !app.p2p_ui.stage_focus_mode;
+                    }
+
+                    if icon_button(ui, p, FluentIcon::WindowApp, "", false)
+                        .on_hover_text("Pop out stream into floating window")
+                        .clicked()
+                    {
+                        app.p2p_ui.stage_popout = true;
+                    }
+
+                    let hero_pinned = app.p2p_ui.pinned == active_kind;
+                    if icon_button(ui, p, FluentIcon::Pin, "", hero_pinned)
+                        .on_hover_text(if hero_pinned {
+                            "Unpin current stream"
+                        } else {
+                            "Pin this stream to main stage"
+                        })
+                        .clicked()
+                    {
+                        app.p2p_ui.toggle_pin(active_kind);
+                    }
+
+                    if is_screen_hero {
+                        // Internal Local HD Resolution Enhancement toggle
+                        let enh = app.config.p2p_call.screen_zoom_enhance;
+                        if icon_button(ui, p, FluentIcon::Sparkles, "HD", enh)
+                            .on_hover_text(
+                                "Internal Resolution Enhancement (100% Local & Encrypted)\n\
+                                 Applies Catmull-Rom bicubic + adaptive sharpening strictly on decrypted pixels when zoomed in.",
+                            )
+                            .clicked()
+                        {
+                            app.config.p2p_call.screen_zoom_enhance = !enh;
+                            app.p2p_ui.zoom_roi_cache.clear();
+                            app.save_config_quiet();
+                        }
+
+                        if icon_button(ui, p, FluentIcon::ZoomIn, "", false)
+                            .on_hover_text("Zoom in (up to 4×)")
+                            .clicked()
+                        {
+                            app.p2p_ui.screen_zoom = (app.p2p_ui.screen_zoom + 0.5).clamp(1.0, 4.0);
+                        }
+
+                        if zoomed_active
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{:.1}×", app.p2p_ui.screen_zoom))
+                                            .monospace()
+                                            .size(10.8)
+                                            .strong()
+                                            .color(p.accent),
+                                    )
+                                    .fill(p.accent_soft)
+                                    .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.5)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(40.0, 26.0)),
+                                )
+                                .on_hover_text("Click to reset zoom to 100%")
+                                .clicked()
+                        {
+                            app.p2p_ui.reset_zoom();
+                        }
+
+                        if zoomed_active
+                            && icon_button(ui, p, FluentIcon::ZoomOut, "", false)
+                                .on_hover_text("Zoom out")
+                                .clicked()
+                        {
+                            let nz = (app.p2p_ui.screen_zoom - 0.5).clamp(1.0, 4.0);
+                            if nz <= 1.02 {
+                                app.p2p_ui.reset_zoom();
+                            } else {
+                                app.p2p_ui.screen_zoom = nz;
+                            }
+                        }
+                    }
+                });
+            },
+        );
+
+        // Picture-in-Picture (PiP) secondary stream card (click to pin/swap!)
+        let pip_candidate: Option<(PinnedTarget, &str)> = [
+            (PinnedTarget::PeerCam, "Friend Cam"),
+            (PinnedTarget::PeerScreen, "Friend Screen"),
+            (PinnedTarget::SelfCam, "My Cam"),
+            (PinnedTarget::SelfScreen, "My Screen"),
+        ]
+        .into_iter()
+        .find(|(k, _)| {
+            *k != active_kind
+                && match k {
+                    PinnedTarget::PeerScreen => peer_screen.is_some(),
+                    PinnedTarget::SelfScreen => self_screen.is_some(),
+                    PinnedTarget::PeerCam => peer_cam.is_some(),
+                    PinnedTarget::SelfCam => self_cam.is_some(),
+                    _ => false,
+                }
+        });
+
+        if let Some((pip_kind, pip_lbl)) = pip_candidate {
+            let pip_w = 186.0_f32.min(canvas_rect.width() * 0.25).max(124.0);
+            let pip_h = (pip_w * 9.0 / 16.0).max(74.0);
+            let pip_rect = Rect::from_min_size(
+                pos2(
+                    canvas_rect.right() - pip_w - 14.0,
+                    canvas_rect.bottom() - pip_h - 14.0,
+                ),
+                Vec2::new(pip_w, pip_h),
+            );
+            let pip_tex_id = {
+                let ctx = ui.ctx().clone();
+                match pip_kind {
+                    PinnedTarget::PeerScreen => ensure_stream_texture(
+                        &ctx,
+                        &mut app.p2p_ui.peer_stream_tex,
+                        "p2p-peer-screen-stream",
+                        peer_screen.unwrap(),
+                    )
+                    .id(),
+                    PinnedTarget::SelfScreen => ensure_stream_texture(
+                        &ctx,
+                        &mut app.p2p_ui.self_preview_tex,
+                        "p2p-self-screen-preview",
+                        self_screen.unwrap(),
+                    )
+                    .id(),
+                    PinnedTarget::PeerCam => ensure_cam_texture(
+                        &ctx,
+                        &mut app.p2p_ui.peer_cam_tex,
+                        "p2p-peer-cam-stream",
+                        peer_cam.unwrap(),
+                    )
+                    .id(),
+                    _ => ensure_cam_texture(
+                        &ctx,
+                        &mut app.p2p_ui.self_cam_tex,
+                        "p2p-self-cam-preview",
+                        self_cam.unwrap(),
+                    )
+                    .id(),
+                }
+            };
+            let pip_resp = ui
+                .interact(pip_rect, ui.id().with("theater_pip_swap"), Sense::click())
+                .on_hover_text(format!("Click to pin {pip_lbl} to main stage"));
+            if ui.is_rect_visible(pip_rect) {
+                let pr = ui.painter();
+                pr.rect(
+                    pip_rect,
+                    CornerRadius::same(9),
+                    Color32::BLACK,
+                    Stroke::new(
+                        if pip_resp.hovered() { 2.0_f32 } else { 1.0_f32 },
+                        if pip_resp.hovered() { p.accent } else { p.border },
+                    ),
+                    StrokeKind::Inside,
+                );
+                pr.image(
+                    pip_tex_id,
+                    pip_rect.shrink(2.0),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                let label_r = Rect::from_min_size(
+                    pos2(pip_rect.left() + 6.0, pip_rect.bottom() - 22.0),
+                    Vec2::new((pip_w - 12.0).min(110.0), 17.0),
+                );
+                pr.rect_filled(
+                    label_r,
+                    CornerRadius::same(5),
+                    p.chrome_bg.gamma_multiply(0.84),
+                );
+                pr.text(
+                    label_r.center(),
+                    Align2::CENTER_CENTER,
+                    pip_lbl,
+                    FontId::proportional(9.8),
+                    p.text_primary,
+                );
+            }
+            if pip_resp.clicked() {
+                app.p2p_ui.pinned = pip_kind;
+                app.p2p_ui.reset_zoom();
+            }
+        }
+    });
+
+    if focus {
+        return;
+    }
+
+    // Compact Speaking-Reactive Participant Strip below Theater Video (with Pin buttons!)
+    ui.add_space(gap_y);
+    let self_muted = app.p2p_call.live.is_mic_muted();
+    let self_deafened = app.p2p_call.live.deafened.load(Ordering::Relaxed);
+    let self_speaking = app.p2p_call.live.local_speaking.load(Ordering::Relaxed);
+    let peer_speaking = !self_deafened
+        && (app.p2p_call.live.peer_speaking.load(Ordering::Relaxed)
+            || peer_status.remote_speaking_flag);
+
+    let strip_gap = 12.0;
+    let card_w = ((video_w - strip_gap) * 0.5).max(160.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(4.0);
+
+        let (_, self_pin_click) = render_compact_participant_strip_card(
+            ui,
+            p,
+            card_w,
+            strip_h,
+            &self_name,
+            Color32::from_rgb(88, 101, 242),
+            self_speaking,
+            self_muted,
+            self_deafened,
+            app.p2p_call.live.screen.is_sharing() || app.p2p_call.live.camera.is_broadcasting(),
+            app.p2p_ui.pinned == PinnedTarget::SelfVoice,
+            None,
+        );
+        if self_pin_click {
+            app.p2p_ui.toggle_pin(PinnedTarget::SelfVoice);
+        }
+
+        ui.add_space(strip_gap);
+
+        let mut vol = app.config.p2p_call.peer_volume;
+        let (vol_chg, peer_pin_click) = render_compact_participant_strip_card(
+            ui,
+            p,
+            card_w,
+            strip_h,
+            &peer_name,
+            Color32::from_rgb(16, 163, 127),
+            peer_speaking,
+            peer_status.muted,
+            peer_status.deafened,
+            peer_screen.is_some() || peer_cam.is_some(),
+            app.p2p_ui.pinned == PinnedTarget::PeerVoice,
+            Some(&mut vol),
+        );
+        if vol_chg {
+            app.config.p2p_call.peer_volume = vol;
+            app.p2p_call.live.set_peer_volume(vol);
+            app.save_config_quiet();
+        }
+        if peer_pin_click {
+            app.p2p_ui.toggle_pin(PinnedTarget::PeerVoice);
+        }
+    });
+}
+
+fn ensure_cam_texture<'a>(
+    ctx: &egui::Context,
+    slot: &'a mut Option<(u32, TextureHandle)>,
+    tex_name: &str,
+    frame: &DecodedCamFrame,
+) -> &'a TextureHandle {
+    let needs_upload = slot.as_ref().is_none_or(|(id, _)| *id != frame.frame_id);
+    if needs_upload {
+        let tex = ctx.load_texture(tex_name, (*frame.image).clone(), TextureOptions::LINEAR);
+        *slot = Some((frame.frame_id, tex));
+    }
+    &slot.as_ref().unwrap().1
+}
+
+fn build_current_cam_settings(app: &VoiceLinkApp) -> CameraSettings {
+    CameraSettings {
+        device_index: app.config.p2p_call.camera_device_index,
+        resolution: app.config.p2p_call.camera_resolution,
+        fps: app.config.p2p_call.camera_fps,
+        sharpness: app.config.p2p_call.camera_sharpness,
+        mirror_self: app.config.p2p_call.camera_mirror_self,
+        bg_mode: app.config.p2p_call.camera_bg_mode,
+        blur_strength: app.config.p2p_call.camera_bg_blur_strength,
+        bg_image_path: app.config.p2p_call.camera_bg_image_path.clone(),
+    }
+}
+
+fn sync_live_cam_settings(app: &mut VoiceLinkApp) {
+    let settings = build_current_cam_settings(app);
+    app.p2p_call.live.camera.update_settings(settings);
+    app.save_config_quiet();
+}
+
+fn render_camera_popover(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalette, inner_w: f32) {
+    let in_call = matches!(app.p2p_call.state(), P2pCallState::InCall { .. });
+    let cam_live = app.p2p_call.live.camera.is_broadcasting();
+    let pfs_on = app.p2p_call.telemetry.pfs_active.load(Ordering::Relaxed);
+
+    // Header
+    ui.allocate_ui_with_layout(
+        Vec2::new(inner_w, 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            icon_widget(ui, FluentIcon::Camera, 14.0, p.accent);
+            section_label(ui, p, "Crisp HD Camera");
+            Frame::new()
+                .fill(p.emerald_soft)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        icon_widget(ui, FluentIcon::Lock, 10.0, p.emerald);
+                        ui.label(
+                            RichText::new(if pfs_on { "E2EE • PFS" } else { "E2EE" })
+                                .size(9.8)
+                                .strong()
+                                .color(p.emerald),
+                        );
+                    });
+                });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("×").size(15.0).color(p.text_muted))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    app.p2p_ui.active_popover = None;
+                }
+                if icon_button(ui, p, FluentIcon::Refresh, "Refresh", false).clicked() {
+                    app.p2p_ui.refresh_cameras();
+                }
+            });
+        },
+    );
+
+    // Private local preview inside popover (works even BEFORE going live!)
+    let preview_h = 148.0;
+    let (prev_r, _) = ui.allocate_exact_size(Vec2::new(inner_w, preview_h), Sense::hover());
+    if let Some(frame) = app.p2p_call.live.camera.latest_local_frame() {
+        let tex_id = ensure_cam_texture(
+            ui.ctx(),
+            &mut app.p2p_ui.self_cam_tex,
+            "p2p-self-cam-preview",
+            &frame,
+        )
+        .id();
+        let fw = frame.width.max(1) as f32;
+        let fh = frame.height.max(1) as f32;
+        let s = (inner_w / fw).min(preview_h / fh);
+        let ir = Rect::from_center_size(prev_r.center(), Vec2::new(fw * s, fh * s));
+        ui.painter().rect(
+            prev_r,
+            CornerRadius::same(10),
+            Color32::BLACK,
+            Stroke::new(1.0_f32, p.border),
+            StrokeKind::Inside,
+        );
+        ui.painter().image(
+            tex_id,
+            ir,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let tag = format!(
+            "{}×{} • {} q90",
+            frame.width,
+            frame.height,
+            if cam_live { "LIVE" } else { "Private Preview" }
+        );
+        ui.painter().text(
+            pos2(prev_r.left() + 8.0, prev_r.top() + 8.0),
+            Align2::LEFT_TOP,
+            tag,
+            FontId::monospace(10.0),
+            if cam_live { p.emerald } else { Color32::WHITE },
+        );
+    } else {
+        ui.painter().rect(
+            prev_r,
+            CornerRadius::same(10),
+            p.chrome_bg,
+            Stroke::new(1.0_f32, p.border),
+            StrokeKind::Inside,
+        );
+        let msg = app
+            .p2p_call
+            .live
+            .camera
+            .last_error()
+            .unwrap_or_else(|| "Starting camera preview...".to_string());
+        ui.painter().text(
+            prev_r.center(),
+            Align2::CENTER_CENTER,
+            truncate_end(&msg, 46),
+            FontId::proportional(11.4),
+            p.text_muted,
+        );
+    }
+
+    // Camera device selector
+    if !app.p2p_ui.cached_cameras.is_empty() {
+        let sel_name = app
+            .p2p_ui
+            .cached_cameras
+            .iter()
+            .find(|c| c.index == app.config.p2p_call.camera_device_index)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| app.p2p_ui.cached_cameras[0].name.clone());
+        ui.allocate_ui_with_layout(
+            Vec2::new(inner_w, 26.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new("Camera").size(11.8).color(p.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("p2p_cam_dev_combo")
+                        .selected_text(truncate_end(&sel_name, 30))
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            let cams = app.p2p_ui.cached_cameras.clone();
+                            for c in cams {
+                                let sel = c.index == app.config.p2p_call.camera_device_index;
+                                if ui.selectable_label(sel, &c.name).clicked() {
+                                    app.config.p2p_call.camera_device_index = c.index;
+                                    sync_live_cam_settings(app);
+                                }
+                            }
+                        });
+                });
+            },
+        );
+    }
+
+    // Resolution (720p HD vs 1080p Full HD)
+    ui.allocate_ui_with_layout(
+        Vec2::new(inner_w, 26.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new("Quality").size(11.8).color(p.text_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut res = app.config.p2p_call.camera_resolution;
+                if segmented_control(
+                    ui,
+                    p,
+                    &[
+                        (CameraResPreset::Res720p, "720p HD"),
+                        (CameraResPreset::Res1080p, "1080p Full HD"),
+                    ],
+                    &mut res,
+                    true,
+                ) {
+                    app.config.p2p_call.camera_resolution = res;
+                    sync_live_cam_settings(app);
+                }
+            });
+        },
+    );
+
+    // Crispness / Anti-Blur Sharpness slider
+    ui.allocate_ui_with_layout(
+        Vec2::new(inner_w, 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(
+                RichText::new("Clarity Sharpness")
+                    .size(11.8)
+                    .color(p.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut pct = (app.config.p2p_call.camera_sharpness * 100.0).round();
+                ui.spacing_mut().slider_width = 160.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut pct, 0.0..=100.0)
+                            .suffix("%")
+                            .fixed_decimals(0),
+                    )
+                    .changed()
+                {
+                    app.config.p2p_call.camera_sharpness = (pct / 100.0).clamp(0.0, 1.0);
+                    sync_live_cam_settings(app);
+                }
+            });
+        },
+    );
+
+    card_divider(ui, p);
+
+    // Background Effects (100% Local on-device)
+    section_label(ui, p, "Background Effect (100% On-Device)");
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BgTab {
+        Off,
+        Blur,
+        Custom,
+    }
+    let mut bg_tab = match app.config.p2p_call.camera_bg_mode {
+        CameraBgMode::None => BgTab::Off,
+        CameraBgMode::Blur => BgTab::Blur,
+        _ => BgTab::Custom,
+    };
+    if segmented_control(
+        ui,
+        p,
+        &[
+            (BgTab::Off, "Original"),
+            (BgTab::Blur, "Background Blur"),
+            (BgTab::Custom, "Custom Background"),
+        ],
+        &mut bg_tab,
+        true,
+    ) {
+        app.config.p2p_call.camera_bg_mode = match bg_tab {
+            BgTab::Off => CameraBgMode::None,
+            BgTab::Blur => CameraBgMode::Blur,
+            BgTab::Custom => {
+                if app.config.p2p_call.camera_bg_image_path.is_some() {
+                    CameraBgMode::CustomImage
+                } else {
+                    CameraBgMode::StudioBlue
+                }
+            }
+        };
+        sync_live_cam_settings(app);
+    }
+
+    if app.config.p2p_call.camera_bg_mode == CameraBgMode::Blur {
+        ui.allocate_ui_with_layout(
+            Vec2::new(inner_w, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new("Blur Strength")
+                        .size(11.8)
+                        .color(p.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut pct = (app.config.p2p_call.camera_bg_blur_strength * 100.0).round();
+                    ui.spacing_mut().slider_width = 160.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut pct, 20.0..=100.0)
+                                .suffix("%")
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        app.config.p2p_call.camera_bg_blur_strength = (pct / 100.0).clamp(0.2, 1.0);
+                        sync_live_cam_settings(app);
+                    }
+                });
+            },
+        );
+    } else if app.config.p2p_call.camera_bg_mode.is_custom_bg() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (m, lbl) in [
+                (CameraBgMode::StudioOled, "OLED Dark"),
+                (CameraBgMode::StudioBlue, "Deep Blue"),
+                (CameraBgMode::StudioWarm, "Warm Desk"),
+                (CameraBgMode::StudioLight, "Light Studio"),
+            ] {
+                let sel = app.config.p2p_call.camera_bg_mode == m;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(lbl).size(11.0).color(if sel {
+                            Color32::WHITE
+                        } else {
+                            p.text_primary
+                        }))
+                        .fill(if sel { p.accent } else { p.surface_bg })
+                        .stroke(Stroke::new(1.0_f32, if sel { p.accent } else { p.border }))
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    app.config.p2p_call.camera_bg_mode = m;
+                    sync_live_cam_settings(app);
+                }
+            }
+            if icon_button(
+                ui,
+                p,
+                FluentIcon::WindowApp,
+                "Browse Image...",
+                app.config.p2p_call.camera_bg_mode == CameraBgMode::CustomImage,
+            )
+            .on_hover_text("Pick any local .png / .jpg / .jpeg custom background image")
+            .clicked()
+            {
+                if let Some(path) = pick_custom_background_image() {
+                    app.config.p2p_call.camera_bg_image_path = Some(path);
+                    app.config.p2p_call.camera_bg_mode = CameraBgMode::CustomImage;
+                    sync_live_cam_settings(app);
+                }
+            }
+        });
+        if app.config.p2p_call.camera_bg_mode == CameraBgMode::CustomImage {
+            if let Some(ref path) = app.config.p2p_call.camera_bg_image_path {
+                let fname = Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path.as_str());
+                ui.label(
+                    RichText::new(format!("Background image: {}", truncate_end(fname, 40)))
+                        .size(10.8)
+                        .color(p.emerald),
+                );
+            }
+        }
+    }
+
+    if app.config.p2p_call.camera_bg_mode != CameraBgMode::None {
+        let has_ref = app.p2p_call.live.camera.has_bg_reference();
+        ui.horizontal(|ui| {
+            if icon_button(
+                ui,
+                p,
+                FluentIcon::Sparkles,
+                if has_ref {
+                    "Recalibrate Empty Room"
+                } else {
+                    "Capture Empty Room"
+                },
+                has_ref,
+            )
+            .on_hover_text(
+                "Step out of frame for 1 second and click for studio-grade cutout accuracy",
+            )
+            .clicked()
+            {
+                app.p2p_call.live.camera.request_calibrate_background();
+            }
+            if has_ref
+                && ui
+                    .add(
+                        egui::Button::new(RichText::new("Reset").size(11.0).color(p.text_muted))
+                            .fill(p.surface_bg)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+            {
+                app.p2p_call.live.camera.clear_background_reference();
+            }
+        });
+    }
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(inner_w, 22.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(
+                RichText::new("Mirror Self Preview")
+                    .size(11.6)
+                    .color(p.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if toggle_switch(ui, p, &mut app.config.p2p_call.camera_mirror_self).changed() {
+                    sync_live_cam_settings(app);
+                }
+            });
+        },
+    );
+
+    // Start / Stop Camera CTA
+    if cam_live {
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("Stop Camera")
+                        .size(12.6)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(p.rose)
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(inner_w, 34.0)),
+            )
+            .clicked()
+        {
+            app.p2p_call.live.camera.stop_broadcast();
+            app.p2p_ui.active_popover = None;
+        }
+    } else {
+        ui.add_enabled_ui(in_call, |ui| {
+            let lbl = format!(
+                "Start Crisp Camera ({})",
+                app.config.p2p_call.camera_resolution.label()
+            );
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(lbl).size(12.6).strong().color(Color32::WHITE))
+                        .fill(p.accent)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(inner_w, 35.0)),
+                )
+                .clicked()
+            {
+                app.save_config_quiet();
+                let s = build_current_cam_settings(app);
+                app.p2p_call.live.camera.start_broadcast(s);
+                app.p2p_ui.active_popover = None;
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_participant_strip_card(
+    ui: &mut Ui,
+    p: &StudioPalette,
+    width: f32,
+    height: f32,
+    name: &str,
+    avatar_bg: Color32,
+    speaking: bool,
+    muted: bool,
+    deafened: bool,
+    streaming: bool,
+    is_pinned: bool,
+    peer_vol: Option<&mut f32>,
+) -> (bool, bool) {
+    let mut vol_changed = false;
+    let mut pin_clicked = false;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(12),
+            p.card_bg,
+            Stroke::new(
+                if speaking { 2.0_f32 } else { 1.0_f32 },
+                if speaking { p.emerald } else { p.border },
+            ),
+            StrokeKind::Inside,
+        );
+
+        let av_c = pos2(rect.left() + 28.0, rect.center().y);
+        if speaking {
+            painter.circle_stroke(av_c, 19.5, Stroke::new(2.2_f32, p.emerald));
+        }
+        painter.circle_filled(av_c, 16.5, avatar_bg);
+        painter.text(
+            av_c,
+            Align2::CENTER_CENTER,
+            extract_initials(name),
+            FontId::proportional(12.2),
+            Color32::WHITE,
+        );
+
+        let mut x = rect.left() + 54.0;
+        let (mic_icon, mic_col) = if deafened {
+            (FluentIcon::HeadphonesOff, p.rose)
+        } else if muted {
+            (FluentIcon::MicrophoneOff, p.rose)
+        } else {
+            (
+                FluentIcon::Microphone,
+                if speaking { p.emerald } else { p.text_muted },
+            )
+        };
+        paint_icon(
+            painter,
+            Rect::from_center_size(pos2(x + 6.5, rect.center().y), Vec2::splat(13.0)),
+            mic_icon,
+            mic_col,
+        );
+        x += 18.0;
+
+        painter.text(
+            pos2(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            truncate_end(name, 14),
+            FontId::proportional(12.8),
+            p.text_primary,
+        );
+
+        if streaming && peer_vol.is_none() {
+            let live_rect = Rect::from_min_size(
+                pos2(rect.right() - 88.0, rect.center().y - 10.0),
+                Vec2::new(46.0, 20.0),
+            );
+            painter.rect_filled(live_rect, CornerRadius::same(6), p.rose_soft);
+            painter.text(
+                live_rect.center(),
+                Align2::CENTER_CENTER,
+                "LIVE",
+                FontId::proportional(10.0),
+                p.rose,
+            );
+        }
+    }
+
+    // Pin button on every compact participant card
+    let pin_rect = Rect::from_min_size(
+        pos2(rect.right() - 34.0, rect.center().y - 12.0),
+        Vec2::new(24.0, 24.0),
+    );
+    let presp = ui
+        .interact(
+            pin_rect,
+            ui.id().with(name).with("strip_pin"),
+            Sense::click(),
+        )
+        .on_hover_text(if is_pinned {
+            "Unpin person"
+        } else {
+            "Pin person"
+        });
+    if ui.is_rect_visible(pin_rect) {
+        ui.painter().rect(
+            pin_rect,
+            CornerRadius::same(6),
+            if is_pinned {
+                p.accent_soft
+            } else if presp.hovered() {
+                p.hover_bg
+            } else {
+                p.surface_bg
+            },
+            Stroke::new(
+                1.0_f32,
+                if is_pinned || presp.hovered() {
+                    p.accent
+                } else {
+                    p.border
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(pin_rect.center(), Vec2::splat(12.0)),
+            FluentIcon::Pin,
+            if is_pinned || presp.hovered() {
+                p.accent
+            } else {
+                p.text_muted
+            },
+        );
+    }
+    if presp.clicked() {
+        pin_clicked = true;
+    }
+
+    if let Some(vol) = peer_vol {
+        let vol_rect = Rect::from_min_size(
+            pos2(rect.right() - 180.0, rect.center().y - 14.0),
+            Vec2::new(138.0, 28.0),
+        );
+        ui.allocate_new_ui(
+            UiBuilder::new()
+                .max_rect(vol_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                let mut pct = (*vol * 100.0).round();
+                ui.spacing_mut().slider_width = 68.0;
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let resp = ui.add(
+                    egui::Slider::new(&mut pct, 0.0..=200.0)
+                        .suffix("%")
+                        .fixed_decimals(0),
+                );
+                if resp.double_clicked() {
+                    *vol = 1.0;
+                    vol_changed = true;
+                } else if resp.changed() {
+                    *vol = (pct / 100.0).clamp(0.0, 2.0);
+                    vol_changed = true;
+                }
+                icon_widget(ui, FluentIcon::Speaker, 13.0, p.text_muted);
+            },
+        );
+    }
+
+    (vol_changed, pin_clicked)
+}
+
+/// Optional detachable floating window when user clicks `Pop Out` on the Theater Stage HUD.
+pub fn render_popout_stream_window(app: &mut VoiceLinkApp, ctx: &egui::Context, p: &StudioPalette) {
+    if !app.p2p_ui.stage_popout || !matches!(app.p2p_call.state(), P2pCallState::InCall { .. }) {
+        return;
+    }
+    let peer_video = app.p2p_call.live.screen.latest_peer_frame();
+    let self_video = if app.config.p2p_call.screen_preview_self {
+        app.p2p_call.live.screen.latest_local_preview()
+    } else {
+        None
+    };
+    let showing_self = match (&peer_video, &self_video) {
+        (Some(_), Some(_)) => app.p2p_ui.prefer_self_preview,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let Some(frame) = (if showing_self {
+        self_video.as_ref()
+    } else {
+        peer_video.as_ref()
+    }) else {
+        app.p2p_ui.stage_popout = false;
+        return;
+    };
+
+    let mut open = true;
+    egui::Window::new("Encrypted Screen Stream")
+        .open(&mut open)
+        .default_size(Vec2::new(760.0, 460.0))
+        .resizable(true)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}×{} • {} FPS • 🔒 E2EE",
+                        frame.width, frame.height, frame.fps_hint
+                    ))
+                    .monospace()
+                    .size(11.2)
+                    .color(p.emerald),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, p, FluentIcon::Minimize, "Dock to Stage", false).clicked() {
+                        app.p2p_ui.stage_popout = false;
+                    }
+                });
+            });
+            let tex = if showing_self {
+                ensure_stream_texture(
+                    ctx,
+                    &mut app.p2p_ui.self_preview_tex,
+                    "p2p-self-screen-preview",
+                    frame,
+                )
+            } else {
+                ensure_stream_texture(
+                    ctx,
+                    &mut app.p2p_ui.peer_stream_tex,
+                    "p2p-peer-screen-stream",
+                    frame,
+                )
+            };
+            ui.add(
+                egui::Image::new(tex)
+                    .max_size(ui.available_size().max(Vec2::new(160.0, 100.0)))
+                    .corner_radius(CornerRadius::same(8)),
+            );
+        });
+    if !open {
+        app.p2p_ui.stage_popout = false;
     }
 }
 

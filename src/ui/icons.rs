@@ -47,6 +47,17 @@ pub enum FluentIcon {
     PhoneOff,
     MessageSquare,
     Settings,
+    ScreenShare,
+    ScreenShareOff,
+    WindowApp,
+    Maximize,
+    Minimize,
+    Camera,
+    CameraOff,
+    Pin,
+    ZoomIn,
+    ZoomOut,
+    Sparkles,
 }
 
 /// Allocate space and paint a centered Fluent vector icon of `size x size`.
@@ -572,6 +583,150 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: FluentIcon, color: Color3
                 painter.line_segment([pos2(k.x, k.y + knob_r), bot], stroke);
                 painter.circle_filled(k, knob_r, color);
             }
+        }
+
+        FluentIcon::ScreenShare => {
+            // Monitor bezel
+            let screen = Rect::from_min_max(pt(-0.88, -0.74), pt(0.88, 0.42));
+            painter.rect_stroke(screen, CornerRadius::same(3), stroke, StrokeKind::Middle);
+            // Stand stem & base
+            painter.line_segment([pt(0.0, 0.42), pt(0.0, 0.80)], stroke);
+            painter.line_segment([pt(-0.44, 0.80), pt(0.44, 0.80)], stroke);
+            // Upward broadcast arrow inside display
+            painter.line_segment([pt(0.0, 0.18), pt(0.0, -0.44)], stroke);
+            painter.add(egui::Shape::line(
+                vec![pt(-0.30, -0.14), pt(0.0, -0.46), pt(0.30, -0.14)],
+                stroke,
+            ));
+        }
+
+        FluentIcon::ScreenShareOff => {
+            paint_icon(
+                painter,
+                rect,
+                FluentIcon::ScreenShare,
+                color.gamma_multiply(0.55),
+            );
+            painter.line_segment(
+                [pt(-0.86, -0.82), pt(0.86, 0.82)],
+                Stroke::new(sw * 1.25, color),
+            );
+        }
+
+        FluentIcon::WindowApp => {
+            let win = Rect::from_min_max(pt(-0.86, -0.70), pt(0.86, 0.72));
+            painter.rect_stroke(win, CornerRadius::same(3), stroke, StrokeKind::Middle);
+            painter.line_segment([pt(-0.82, -0.26), pt(0.82, -0.26)], stroke);
+            painter.circle_filled(pt(-0.56, -0.48), sw * 0.65, color);
+            painter.circle_filled(pt(-0.28, -0.48), sw * 0.65, color);
+        }
+
+        FluentIcon::Maximize => {
+            let b = 0.78_f32;
+            let l = 0.34_f32;
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                painter.add(egui::Shape::line(
+                    vec![pt(sx * b, sy * l), pt(sx * b, sy * b), pt(sx * l, sy * b)],
+                    stroke,
+                ));
+            }
+        }
+
+        FluentIcon::Minimize => {
+            let b = 0.82_f32;
+            let i = 0.34_f32;
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                painter.add(egui::Shape::line(
+                    vec![pt(sx * i, sy * b), pt(sx * i, sy * i), pt(sx * b, sy * i)],
+                    stroke,
+                ));
+            }
+        }
+
+        FluentIcon::Camera => {
+            let body = Rect::from_min_max(pt(-0.88, -0.58), pt(0.32, 0.58));
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Middle);
+            let lens = vec![
+                pt(0.32, -0.22),
+                pt(0.88, -0.56),
+                pt(0.88, 0.56),
+                pt(0.32, 0.22),
+            ];
+            painter.add(egui::Shape::closed_line(lens, stroke));
+        }
+
+        FluentIcon::CameraOff => {
+            paint_icon(
+                painter,
+                rect,
+                FluentIcon::Camera,
+                color.gamma_multiply(0.55),
+            );
+            painter.line_segment(
+                [pt(-0.86, -0.82), pt(0.86, 0.82)],
+                Stroke::new(sw * 1.25, color),
+            );
+        }
+
+        FluentIcon::Pin => {
+            // Crisp diagonal pushpin silhouette
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    pt(-0.20, -0.88),
+                    pt(0.76, 0.08),
+                    pt(0.46, 0.20),
+                    pt(0.08, -0.18),
+                    pt(-0.24, 0.28),
+                    pt(-0.46, 0.06),
+                    pt(-0.08, -0.32),
+                    pt(-0.32, -0.58),
+                ],
+                stroke,
+            ));
+            painter.line_segment(
+                [pt(-0.35, 0.17), pt(-0.82, 0.82)],
+                Stroke::new(sw * 1.1, color),
+            );
+        }
+
+        FluentIcon::ZoomIn => {
+            let lc = pos2(c.x - s * 0.07, c.y - s * 0.07);
+            let r = s * 0.28;
+            painter.circle_stroke(lc, r, stroke);
+            painter.line_segment([lc + vec2(r * 0.72, r * 0.72), pt(0.84, 0.84)], stroke);
+            painter.line_segment(
+                [lc + vec2(-r * 0.45, 0.0), lc + vec2(r * 0.45, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [lc + vec2(0.0, -r * 0.45), lc + vec2(0.0, r * 0.45)],
+                stroke,
+            );
+        }
+
+        FluentIcon::ZoomOut => {
+            let lc = pos2(c.x - s * 0.07, c.y - s * 0.07);
+            let r = s * 0.28;
+            painter.circle_stroke(lc, r, stroke);
+            painter.line_segment([lc + vec2(r * 0.72, r * 0.72), pt(0.84, 0.84)], stroke);
+            painter.line_segment(
+                [lc + vec2(-r * 0.45, 0.0), lc + vec2(r * 0.45, 0.0)],
+                stroke,
+            );
+        }
+
+        FluentIcon::Sparkles => {
+            let star = vec![
+                pt(0.0, -0.88),
+                pt(0.22, -0.22),
+                pt(0.88, 0.0),
+                pt(0.22, 0.22),
+                pt(0.0, 0.88),
+                pt(-0.22, 0.22),
+                pt(-0.88, 0.0),
+                pt(-0.22, -0.22),
+            ];
+            painter.add(egui::Shape::closed_line(star, stroke));
         }
     }
 }
